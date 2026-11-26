@@ -147,12 +147,14 @@ class AngelFeed:
                 bars.append(Bar(d, float(o), float(h), float(l), float(c)))
         return bars
 
-    def first15(self, token, day: dt.date):
-        """High/low of the 09:00-09:15 candle, or None if not available yet."""
-        rows = self._candles(token, "FIFTEEN_MINUTE", dt.datetime.combine(day, dt.time(9, 0)),
-                             dt.datetime.combine(day, dt.time(9, 15)))
+    def first15(self, token, day: dt.date, open_time: dt.time = dt.time(9, 0)):
+        """Official high/low/open of the first 15-minute candle (from the exchange data), or None if
+        it isn't published yet. More accurate than the bot's own price samples, which can miss a
+        brief spike."""
+        start = dt.datetime.combine(day, open_time)
+        rows = self._candles(token, "FIFTEEN_MINUTE", start, start + dt.timedelta(minutes=15))
         for ts, o, h, l, c, *_ in rows:
-            if dt.datetime.fromisoformat(ts).time() == dt.time(9, 0):
+            if dt.datetime.fromisoformat(ts).replace(tzinfo=None) == start:
                 return float(h), float(l), float(o)
         return None
 
@@ -271,8 +273,8 @@ class SimFeed:
     def daily_bars(self, token, before, days=20):
         return [b for b in self.history.get(token, []) if b.date < before][-days:]
 
-    def first15(self, token, day):
-        return None   # SimFeed builds the 09:15 candle from its own ticks
+    def first15(self, token, day, open_time=None):
+        return None   # SimFeed builds the 15-minute candle from its own ticks
 
     def minute_candles(self, token, start, end):
         return []     # the fake market has no history to replay

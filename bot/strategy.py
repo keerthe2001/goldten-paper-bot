@@ -216,6 +216,8 @@ class Engine:
         self.last_tick: str | None = None
         self._prev: float | None = None
         self.open_time: dt.time | None = None    # 09:00 normally, 17:00 on a 2nd-session-only day
+        self.require_official15 = False          # live mode: gap levels wait for the exchange's candle
+        self.official15: set = set()             # contracts whose first15 came from the exchange
         self.placed: set = set()                 # contracts whose 09:10 / 17:10 orders are placed
 
     # ------------------------------------------------------------------ morning
@@ -229,6 +231,7 @@ class Engine:
         self.entries_today = {1: 0, -1: 0}
         self.last_tick = None
         self.open_time, self.placed = None, set()
+        self.official15 = set()
         self.active = pick_contract(day, expiries, self.roll_days, self.holidays)
         self.levels = {c: lv for c in bars if (lv := compute_levels(c, bars[c]))}
         if not self.active or self.active not in self.levels:
@@ -372,11 +375,19 @@ class Engine:
                                  f"stop moves to the 15-minute candle"))
         return ev
 
+    def set_official15(self, contract, high, low):
+        """Exchange's own first-15-minute candle: replaces the one built from price samples."""
+        self.first15[contract] = [high, low]
+        self.official15.add(contract)
+
     def _resolve_gaps(self, iso, contract):
         ev = []
         h = self.first15.get(contract)
         if not h:
             return ev
+        if self.require_official15 and contract not in self.official15 \
+                and (self.gap_stop == "wait" or "wait" in self.gap_entry.values()):
+            return ev            # main.py fetches the official candle; resolve once it arrives
         hi, lo = h
         if contract == self.active:
             for side in (1, -1):
@@ -523,7 +534,7 @@ class Engine:
                                   entries_today={str(k): v for k, v in self.entries_today.items()},
                                   last_price=self.last_price,
                                   open_time=self.open_time.isoformat() if self.open_time else None,
-                                  placed=sorted(self.placed)))
+                                  placed=sorted(self.placed), official15=sorted(self.official15)))
 
     def restore_intraday(self, d: dict | None) -> str | None:
         """After prepare_day(): if the saved state is from today, put back today's open, 09:15 candle,
@@ -539,6 +550,7 @@ class Engine:
         self.last_tick = d.get("last_tick")
         self.open_time = dt.time.fromisoformat(d["open_time"]) if d.get("open_time") else None
         self.placed = set(d.get("placed", []))
+        self.official15 = set(d.get("official15", []))
         return self.last_tick
 
     def load_state(self, d: dict):

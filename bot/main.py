@@ -132,6 +132,36 @@ class Bot:
         self.store.set("contracts", {s: {"token": c["token"], "expiry": c["expiry"].isoformat()}
                                      for s, c in contracts.items()})
 
+    def fetch_official15(self, now: dt.datetime):
+        """After the first 15 minutes, take the exchange's candle (needed for gap entries / gap stops)."""
+        e = self.engine
+        if self.mode != "live" or not e.open_time or not e.day:
+            return
+        O = dt.datetime.combine(e.day, e.open_time)
+        if now < O + dt.timedelta(minutes=15, seconds=5):
+            return
+        need = {c for c in ({e.active} | ({e.pos.contract} if e.pos else set())) if c and c not in e.official15}
+        if not need or time.time() - getattr(self, "_last15_try", 0) < 10:
+            return
+        self._last15_try = time.time()
+        for sym in need:
+            tok = next((t for t, s in self.token_to_symbol.items() if s == sym), None)
+            try:
+                c = self.feed.first15(tok, e.day, e.open_time) if tok else None
+            except Exception as exc:
+                c = None
+                log.warning("15-minute candle for %s not available yet (%s)", sym, exc)
+            if c:
+                hi, lo, _ = c
+                own = e.first15.get(sym)
+                e.set_official15(sym, hi, lo)
+                log.info("Official 15-minute candle %s: H %.0f L %.0f (own prices: %s)", sym, hi, lo,
+                         f"H {own[0]:.0f} L {own[1]:.0f}" if own else "none")
+            elif now >= O + dt.timedelta(minutes=17):
+                e.official15.add(sym)           # give up waiting: use the candle from our own prices
+                log.warning("No official 15-minute candle for %s by %s; using own prices", sym,
+                            (O + dt.timedelta(minutes=17)).strftime("%H:%M"))
+
     def replay(self, start: dt.datetime, end: dt.datetime, tokens: dict):
         from .feed import candles_to_ticks
         merged = []
@@ -143,6 +173,7 @@ class Bot:
         merged.sort(key=lambda x: x[0])
         if not merged:
             return
+        self.engine.official15.update(tokens)    # 1-minute candles carry the true highs and lows
         log.info("Replaying %d prices from %s to %s", len(merged), start.strftime("%H:%M"), end.strftime("%H:%M"))
         for t, sym, px in merged:
             evs = self.engine.on_tick(t, sym, px)
@@ -238,6 +269,7 @@ class Bot:
                     self.tick_count += 1
                     self.handle(self.engine.on_tick(self.feed.now(), sym, px))
             time.sleep(3)
+        self.fetch_official15(self.feed.now())
         self.beat()
 
 
