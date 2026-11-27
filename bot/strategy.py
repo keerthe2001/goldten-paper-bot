@@ -54,14 +54,15 @@ class Levels:
     ll4: float
     hh2: float
     ll2: float
+    b: float = NORMAL["B"]     # entry buffer (0.12%)
 
     @property
     def buy_entry(self):
-        return self.hh4 * (1 + NORMAL["B"])
+        return self.hh4 * (1 + self.b)
 
     @property
     def sell_entry(self):
-        return self.ll4 * (1 - NORMAL["B"])
+        return self.ll4 * (1 - self.b)
 
 
 @dataclass
@@ -182,20 +183,21 @@ def pick_contract(day: dt.date, expiries: dict, roll_days: int, holidays=frozens
     return None
 
 
-def compute_levels(contract: str, bars: list[Bar]) -> Optional[Levels]:
+def compute_levels(contract: str, bars: list[Bar], b: float = NORMAL["B"]) -> Optional[Levels]:
     """bars: completed daily bars (oldest -> newest), today's bar NOT included."""
     if len(bars) < 4:
         return None
     b4, b2 = bars[-4:], bars[-2:]
-    return Levels(contract, max(b.high for b in b4), min(b.low for b in b4),
-                  max(b.high for b in b2), min(b.low for b in b2))
+    return Levels(contract, max(x.high for x in b4), min(x.low for x in b4),
+                  max(x.high for x in b2), min(x.low for x in b2), b)
 
 
 class Engine:
     def __init__(self, wallet: Wallet, lots: int = 2, roll_days: int = 10,
                  roll_time: dt.time = dt.time(21, 0), session_open: dt.time = dt.time(9, 0),
-                 holidays=frozenset()):
+                 holidays=frozenset(), normal: dict = NORMAL, gap: dict = GAP):
         self.wallet = wallet
+        self.normal, self.gap = normal, gap      # rule percentages (gold 1.5%, silver 2%)
         self.lots = lots
         self.roll_days = roll_days
         self.roll_time = roll_time
@@ -233,7 +235,7 @@ class Engine:
         self.open_time, self.placed = None, set()
         self.official15 = set()
         self.active = pick_contract(day, expiries, self.roll_days, self.holidays)
-        self.levels = {c: lv for c in bars if (lv := compute_levels(c, bars[c]))}
+        self.levels = {c: lv for c in bars if (lv := compute_levels(c, bars[c], self.normal["B"]))}
         if not self.active or self.active not in self.levels:
             ev.append(Event(ts, "INFO", note=f"No tradable contract / not enough history (active={self.active})"))
             return ev
@@ -392,13 +394,13 @@ class Engine:
         if contract == self.active:
             for side in (1, -1):
                 if self.gap_entry[side] == "wait":
-                    px = hi * (1 + GAP["B"]) if side == 1 else lo * (1 - GAP["B"])
+                    px = hi * (1 + self.gap["B"]) if side == 1 else lo * (1 - self.gap["B"])
                     self.gap_entry[side] = px
                     ev.append(Event(iso, "GAP", contract, side, price=_round(px),
                                     note=f"15-minute candle H {hi:.0f} L {lo:.0f}: gap "
                                          f"{'buy' if side == 1 else 'sell'} entry {px:.0f}"))
         if self.gap_stop == "wait" and self.pos and contract == self.pos.contract:
-            self.pos.sl = lo * (1 - NORMAL["B"]) if self.pos.side == 1 else hi * (1 + NORMAL["B"])
+            self.pos.sl = lo * (1 - self.normal["B"]) if self.pos.side == 1 else hi * (1 + self.normal["B"])
             self.gap_stop = None
             ev.append(Event(iso, "GAP", contract, self.pos.side, price=_round(self.pos.sl), trade=self.pos.opened,
                             note=f"Stop-loss set from the 15-minute candle: {self.pos.sl:.0f}"))
@@ -457,7 +459,7 @@ class Engine:
             return [Event(iso, "SKIP", self.active, side, self.lots, price,
                           note=f"Insufficient funds: need {self.wallet.margin_for(price, self.lots):.0f} "
                                f"margin at {price:.0f}, available {self.wallet.available:.0f}")]
-        params = GAP if gap else NORMAL
+        params = self.gap if gap else self.normal
         self.wallet.block(self.lots, price)
         chg = self.wallet.order_charges(price * self.wallet.mult * self.lots, is_sell=(side == -1))
         self.wallet.charges += chg
@@ -506,8 +508,9 @@ class Engine:
             active=self.active,
             levels=None if not lv else dict(contract=lv.contract, hh4=lv.hh4, ll4=lv.ll4, hh2=lv.hh2, ll2=lv.ll2,
                                             buy_entry=_round(lv.buy_entry), sell_entry=_round(lv.sell_entry),
-                                            buy_target=_round(lv.buy_entry * (1 + NORMAL["T"])),
-                                            sell_target=_round(lv.sell_entry * (1 - NORMAL["T"]))),
+                                            buy_target=_round(lv.buy_entry * (1 + self.normal["T"])),
+                                            sell_target=_round(lv.sell_entry * (1 - self.normal["T"]))),
+            gap_target_pct=self.gap["T"],
             gap_entry={str(k): v for k, v in self.gap_entry.items()},
             gap_stop=self.gap_stop,
             roll_pending=self.roll_pending,
@@ -556,6 +559,8 @@ class Engine:
     def load_state(self, d: dict):
         if not d:
             return
+        mult = self.wallet.mult
         self.wallet = Wallet.from_dict(d["wallet"], self.wallet.margin_pct, self.wallet.buffer)
+        self.wallet.mult = mult
         self.pos = Position(**d["pos"]) if d.get("pos") else None
         self.roll_pending = d.get("roll_pending", False)

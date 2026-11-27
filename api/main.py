@@ -18,6 +18,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Query
 from fastapi.responses import FileResponse, StreamingResponse
 
+from bot.products import PRODUCTS, key
 from bot.store import Store
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -26,7 +27,7 @@ DB = ROOT / os.getenv("DB_PATH", "data/goldten.db")
 LOG = ROOT / os.getenv("LOG_DIR", "logs") / "bot.log"
 STALE_AFTER = 20  # seconds without a heartbeat -> bot shown as stopped
 
-app = FastAPI(title="Gold Ten Paper Bot API")
+app = FastAPI(title="MCX Paper Bot API")
 
 
 def store() -> Store | None:
@@ -43,10 +44,13 @@ def status():
         return {"alive": False, "reason": "No database yet: the bot has not started."}
     beat, updated = s.get_with_time("heartbeat")
     age = None if updated is None else round(time.time() - updated, 1)
+    strategies = (beat or {}).get("strategies") or [dict(id="GOLDTEN", label="Gold Ten", mult=1)]
     return {
         "alive": age is not None and age < STALE_AFTER,
         "heartbeat_age_s": age,
         "heartbeat": beat,
+        "strategies": strategies,
+        "snapshots": {x["id"]: s.get(key(x["id"], "snapshot")) for x in strategies},
         "snapshot": s.get("snapshot"),
         "server_time": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -56,24 +60,34 @@ def status():
 def config():
     """What the dashboard needs to embed the tracking sheet (behind the Nginx login)."""
     sid = os.getenv("GOOGLE_SHEET_ID") or ""
-    gid = os.getenv("GOOGLE_SHEET_GID") or ""
-    return {"sheet_url": f"https://docs.google.com/spreadsheets/d/{sid}/edit?rm=minimal" + (f"#gid={gid}" if gid else "")
-            if sid else None}
+
+    def url(gid):
+        return f"https://docs.google.com/spreadsheets/d/{sid}/edit?rm=minimal" + (f"#gid={gid}" if gid else "")
+    gids = {p: os.getenv(f"GOOGLE_SHEET_GID_{p}") or (os.getenv("GOOGLE_SHEET_GID") if p == "GOLDTEN" else "")
+            for p in PRODUCTS}
+    return {"sheet_url": url(gids["GOLDTEN"]) if sid else None,
+            "sheet_urls": {p: url(g) for p, g in gids.items()} if sid else {}}
 
 
 @app.get("/api/events")
-def events(limit: int = Query(200, le=2000), trades_only: bool = False):
+def events(limit: int = Query(200, le=2000), trades_only: bool = False, strategy: str | None = None):
     s = store()
     if not s:
         return []
     kinds = ["ENTRY", "TARGET", "STOP", "ROLL_OUT", "ROLL_IN", "SKIP"] if trades_only else None
-    return s.events(limit, kinds)
+    try:
+        return s.events(limit, kinds, strategy)
+    except sqlite3.OperationalError:          # database from before the multi-product update
+        return s.events(limit, kinds) if strategy in (None, "GOLDTEN") else []
 
 
 @app.get("/api/equity")
-def equity():
+def equity(strategy: str = "GOLDTEN"):
     s = store()
-    return s.equity_curve() if s else []
+    try:
+        return s.equity_curve(strategy=strategy) if s else []
+    except sqlite3.OperationalError:
+        return []
 
 
 @app.get("/api/logs")

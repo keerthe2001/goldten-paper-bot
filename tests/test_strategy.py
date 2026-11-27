@@ -235,3 +235,32 @@ def test_second_session_only_day_uses_1700_timing():
     assert e.open_time == dt.time(17, 0) and "ENTRY" not in kinds(ev)
     ev = ticks(e, NOV, [((17, 10), 129900), ((18, 0), 130200)])
     assert kinds(ev) == ["ENTRY"]
+
+
+def test_silver_micro_uses_2pct_rules_and_excel_example():
+    """Course Excel, Silver Fut sheet (18 Nov 2025): buy 169254 / target 172639 / SL1 165869,
+    sell 156562 / target 153431 / SL1 159693."""
+    from bot.products import PRODUCTS
+    p = PRODUCTS["SILVERM"]                                       # Silver Mini: 5 kg -> Rs 5 per point
+    sv = bars([(165531, 157800), (169051, 164129), (167150, 157090), (160288, 156750)])
+    e = Engine(Wallet(p.capital, 0.10, 0.25, p.mult), lots=2, roll_days=10, normal=p.normal, gap=p.gap)
+    e.prepare_day(DAY, EXP, {NOV: sv})
+    lv = e.levels[NOV]
+    assert round(lv.buy_entry) == 169254 and round(lv.sell_entry) == 156562
+    ev = ticks(e, NOV, [((9, 0), 165000), ((9, 10), 165000), ((10, 0), 169300)])
+    assert kinds(ev) == ["ENTRY"]
+    assert round(e.pos.target) == 172639 and round(e.pos.sl) == 165869
+    ev = ticks(e, NOV, [((11, 0), 172700)])
+    tgt = [x for x in ev if x.kind == "TARGET"][0]
+    assert tgt.pnl == pytest.approx((e.pos.target - e.pos.entry) * 5, rel=1e-6)   # 1 lot x 5 kg
+
+
+def test_gold_products_scale_pnl_by_lot_size():
+    from bot.products import PRODUCTS
+    for pid, mult in (("GOLDTEN", 1), ("GOLDM", 10), ("GOLD", 100)):
+        p = PRODUCTS[pid]
+        e = Engine(Wallet(p.capital, 0.10, 0.25, p.mult), lots=2, roll_days=10, normal=p.normal, gap=p.gap)
+        e.prepare_day(DAY, EXP, {NOV: HIST})
+        ticks(e, NOV, [((9, 0), 129000), ((9, 10), 129000), ((10, 0), 130200)])
+        assert e.pos and e.pos.target == pytest.approx(130000 * 1.0012 * 1.015)
+        assert e.unrealized() == pytest.approx((130200 - 130000 * 1.0012) * 2 * mult)

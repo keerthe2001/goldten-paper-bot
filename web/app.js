@@ -5,6 +5,53 @@ const inr = (v, d = 0) => (v === null || v === undefined || Number.isNaN(v)) ? "
 const px = (v) => (v === null || v === undefined) ? "—" : Number(v).toLocaleString("en-IN", { maximumFractionDigits: 0 });
 const signed = (el, v) => { el.textContent = inr(v); el.className = "num " + (v > 0 ? "up" : v < 0 ? "down" : ""); };
 const SIDE = { "1": "BUY", "-1": "SELL", "0": "" };
+// which strategy the detail cards show (Gold Ten by default; remembered per browser)
+let sel = "GOLDTEN";
+try { sel = localStorage.getItem("strategy") || "GOLDTEN"; } catch (e) { /* storage blocked */ }
+let sheetUrls = {}, strategyLabels = {};
+const todayPnl = (snap) => (snap ? snap.unrealized : null);   // P/L of the open position
+
+function select(id) {
+  if (id === sel) return;
+  sel = id;
+  try { localStorage.setItem("strategy", id); } catch (e) { /* ignore */ }
+  $("trades").replaceChildren(Object.assign(document.createElement("tr"), { innerHTML: '<td colspan="7" class="empty">Loading…</td>' }));
+  refreshStatus(); refreshTrades(); refreshCurve(); showSheet();
+}
+
+function statusOf(snap) {
+  if (!snap) return "—";
+  const p = snap.position;
+  if (p) return `${SIDE[p.side]} ${p.lots} lot${p.lots > 1 ? "s" : ""}`;
+  const g = snap.gap_entry || {};
+  if (g["1"] === "wait" || g["-1"] === "wait") return "Gap: waiting";
+  return "Flat";
+}
+
+function drawSummary(s) {
+  const rows = (s.strategies || []).map((x) => {
+    const snap = (s.snapshots || {})[x.id] || {};
+    const w = snap.wallet || {};
+    const total = w.realized == null ? null : w.realized - (w.charges || 0) + (snap.unrealized || 0);
+    const tr = document.createElement("tr");
+    tr.className = x.id === sel ? "sel" : "";
+    tr.onclick = () => select(x.id);
+    const cells = [x.label, statusOf(snap), px((snap.last_price || {})[snap.active]),
+      inr(todayPnl(snap)), inr(total), inr(w.equity)];
+    cells.forEach((c, i) => {
+      const td = document.createElement("td");
+      td.textContent = c;
+      if (i >= 2) td.className = "r num";
+      if ((i === 3 || i === 4) && c !== "—") {
+        const v = i === 3 ? todayPnl(snap) : total;
+        td.className += v > 0 ? " up" : v < 0 ? " down" : "";
+      }
+      tr.appendChild(td);
+    });
+    return tr;
+  });
+  if (rows.length) $("summary").replaceChildren(...rows);
+}
 
 async function getJSON(path) {
   const r = await fetch(path, { cache: "no-store" });
@@ -23,9 +70,12 @@ async function refreshStatus() {
     $("beat").textContent = s.heartbeat_age_s == null ? (s.reason || "") :
       `heartbeat ${s.heartbeat_age_s}s ago · ${hb.mode || ""}`;
 
-    const snap = s.snapshot || {};
+    (s.strategies || []).forEach((x) => { strategyLabels[x.id] = x.label; });
+    if (s.strategies && !s.strategies.some((x) => x.id === sel)) sel = s.strategies[0].id;
+    drawSummary(s);
+    const snap = (s.snapshots || {})[sel] || (sel === "GOLDTEN" ? s.snapshot : null) || {};
     const lv = snap.levels;
-    $("contract").textContent = "MCX GOLDTEN · " + (snap.active || "—");
+    $("contract").textContent = `${strategyLabels[sel] || sel} · ${snap.active || "—"}`;
     const last = snap.last_price || {};
     $("ltp").textContent = px(last[snap.active]);
     $("feed").textContent = hb.market_time ? `${hb.feed} feed · market time ${hb.market_time.replace("T", " ")}` : "—";
@@ -41,16 +91,19 @@ async function refreshStatus() {
           $(boxT).textContent = px(side === "1" ? v * (1 + pct) : v * (1 - pct));
         } else { $(boxE).textContent = px(normal); $(boxT).textContent = px(target); }
       };
-      show("1", lv.buy_entry, lv.buy_target, 0.0125, "buy", "buyT");
-      show("-1", lv.sell_entry, lv.sell_target, 0.0125, "sell", "sellT");
+      const gp = snap.gap_target_pct || 0.0125;
+      show("1", lv.buy_entry, lv.buy_target, gp, "buy", "buyT");
+      show("-1", lv.sell_entry, lv.sell_target, gp, "sell", "sellT");
       $("d4").textContent = `${px(lv.hh4)} / ${px(lv.ll4)}`; $("d2").textContent = `${px(lv.hh2)} / ${px(lv.ll2)}`;
+    } else {
+      ["buy", "buyT", "sell", "sellT", "d4", "d2"].forEach((id) => { $(id).textContent = "—"; });
     }
     const flags = [];
     for (const [side, v] of Object.entries(snap.gap_entry || {})) {
-      if (v === "wait") flags.push(`Gap ${side === "1" ? "up" : "down"}: waiting for 09:15 candle`);
+      if (v === "wait") flags.push(`Gap ${side === "1" ? "up" : "down"}: waiting for 15-min candle`);
       else if (v) flags.push(`Gap ${side === "1" ? "buy" : "sell"} entry ${px(v)}`);
     }
-    if (snap.gap_stop === "wait") flags.push("Opened beyond stop: waiting for 09:15 candle");
+    if (snap.gap_stop === "wait") flags.push("Opened beyond stop: waiting for 15-min candle");
     if (snap.roll_pending) flags.push("Rollover due today");
     $("flags").replaceChildren(...flags.map((t) => Object.assign(document.createElement("span"), { className: "flag", textContent: t })));
 
@@ -80,9 +133,14 @@ async function refreshStatus() {
 
 async function refreshTrades() {
   try {
-    const rows = await getJSON("api/events?trades_only=true&limit=100");
+    const want = sel;
+    const rows = await getJSON(`api/events?trades_only=true&limit=100&strategy=${encodeURIComponent(want)}`);
     const tb = $("trades");
-    if (!rows.length) return;
+    if (want !== sel) return;
+    if (!rows.length) {
+      tb.replaceChildren(Object.assign(document.createElement("tr"), { innerHTML: '<td colspan="7" class="empty">No trades yet.</td>' }));
+      return;
+    }
     tb.replaceChildren(...rows.map((r) => {
       const tr = document.createElement("tr");
       const cells = [r.ts.replace("T", " ").slice(5, 16), r.kind, SIDE[r.side], r.lots, px(r.price),
@@ -101,7 +159,7 @@ async function refreshTrades() {
 
 async function refreshCurve() {
   try {
-    const pts = await getJSON("api/equity");
+    const pts = await getJSON(`api/equity?strategy=${encodeURIComponent(sel)}`);
     const c = $("curve"), ctx = c.getContext("2d");
     const dpr = window.devicePixelRatio || 1, W = c.clientWidth, H = 90;
     c.width = W * dpr; c.height = H * dpr; ctx.scale(dpr, dpr); ctx.clearRect(0, 0, W, H);
@@ -130,17 +188,24 @@ function startLogs() {
   es.onerror = () => { /* the browser reconnects automatically */ };
 }
 
+function showSheet() {
+  const u = sheetUrls[sel];
+  if (!u) return;
+  if ($("sheet").src !== u) $("sheet").src = u;
+  $("sheetLink").href = u.replace("?rm=minimal", "");
+  $("sheetTitle").textContent = `${strategyLabels[sel] || sel} sheet`;
+  $("sheetCard").hidden = false;
+}
+
 async function loadSheet() {
   try {
     const c = await getJSON("api/config");
-    if (!c.sheet_url) return;
-    $("sheet").src = c.sheet_url;
-    $("sheetLink").href = c.sheet_url.replace("?rm=minimal", "");
-    $("sheetCard").hidden = false;
+    sheetUrls = c.sheet_urls || (c.sheet_url ? { GOLDTEN: c.sheet_url } : {});
+    showSheet();
   } catch (e) { /* no sheet configured */ }
 }
 
-refreshStatus(); refreshTrades(); refreshCurve(); startLogs(); loadSheet();
+refreshStatus().then(loadSheet); refreshTrades(); refreshCurve(); startLogs();
 setInterval(refreshStatus, 3000);
 setInterval(refreshTrades, 10000);
 setInterval(refreshCurve, 60000);

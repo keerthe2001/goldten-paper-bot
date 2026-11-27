@@ -28,7 +28,7 @@ if echo "$changed" | grep -qE '^(bot/|requirements.txt)'; then
   echo "==> Restarting the bot"
   sudo systemctl restart goldten-bot
 fi
-if echo "$changed" | grep -qE '^(api/|bot/store.py|requirements.txt)'; then
+if echo "$changed" | grep -qE '^(api/|bot/store.py|bot/products.py|requirements.txt)'; then
   echo "==> Restarting the dashboard API"
   sudo systemctl restart goldten-api
 fi

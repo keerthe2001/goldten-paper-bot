@@ -1,6 +1,6 @@
 """Market data feeds.
 
-AngelFeed  - real MCX GOLDTEN prices from Angel One SmartAPI
+AngelFeed  - real MCX futures prices (Gold Ten, Gold, Silver, ...) from Angel One SmartAPI
              (WebSocket stream first, REST polling as automatic backup).
 SimFeed    - a fake Gold Ten market with a fast clock, for testing on your laptop.
 
@@ -111,16 +111,21 @@ class AngelFeed:
         log.info("Logged in to Angel One as %s", self.client_code)
 
     # ---- instruments ----
-    def contracts(self) -> dict:
-        """{trading_symbol: {"token": str, "expiry": date}} for GOLDTEN futures."""
+    def contracts(self, names=None) -> dict:
+        """{name: {trading_symbol: {"token": str, "expiry": date}}} for the given MCX futures
+        (e.g. ["GOLDTEN", "SILVERMIC"]); one scrip-master download covers them all."""
+        names = list(names or [self.symbol])
         data = _retry(lambda: requests.get(SCRIP_MASTER, timeout=60).json(), "Scrip master download")
-        out = {}
+        out = {n: {} for n in names}
         for r in data:
-            if r.get("exch_seg") == "MCX" and r.get("name") == self.symbol and r.get("instrumenttype") == "FUTCOM":
+            if r.get("exch_seg") == "MCX" and r.get("name") in out and r.get("instrumenttype") == "FUTCOM":
                 exp = dt.datetime.strptime(r["expiry"], "%d%b%Y").date()
-                out[r["symbol"]] = {"token": r["token"], "expiry": exp}
-        if not out:
-            raise RuntimeError(f"No {self.symbol} futures found in scrip master")
+                out[r["name"]][r["symbol"]] = {"token": r["token"], "expiry": exp}
+        for n in names:
+            if not out[n]:
+                log.error("No %s futures found in scrip master", n)
+        if not any(out.values()):
+            raise RuntimeError(f"No futures found in scrip master for {names}")
         return out
 
     # ---- history ----
@@ -190,7 +195,7 @@ class AngelFeed:
             except Exception as exc:
                 log.warning("Bad stream message: %s", exc)
 
-        sws.on_open = lambda wsapp: sws.subscribe("goldten", 1, [{"exchangeType": 5, "tokens": tokens}])
+        sws.on_open = lambda wsapp: sws.subscribe("paperbot", 1, [{"exchangeType": 5, "tokens": tokens}])
         sws.on_data = on_data
         sws.on_error = lambda *a: log.warning("Stream error: %s", a[-1] if a else "")
         sws.on_close = lambda wsapp: log.warning("Stream closed")
@@ -225,6 +230,7 @@ class SimFeed:
         self.last_stream_tick = time.time()
         self._cb = None
         self._contracts = self._make_contracts(day)
+        self._all: dict[str, str] = {}             # token -> symbol for every product asked for
         self._seed_history(day)
 
     def now(self) -> dt.datetime:
@@ -236,7 +242,10 @@ class SimFeed:
     def login(self):
         log.info("SimFeed: pretend login OK")
 
-    def _make_contracts(self, day):
+    SIM_PRICE = {"GOLDTEN": 1.0, "GOLDM": 1.0, "GOLD": 1.0, "SILVERMIC": 1.25,
+                 "SILVERM": 1.25, "SILVER": 1.25}
+
+    def _make_contracts(self, day, name="GOLDTEN"):
         out, d = {}, day.replace(day=1)
         for i in range(4):
             m = (d.month - 1 + i) % 12 + 1
@@ -245,11 +254,20 @@ class SimFeed:
             exp = nxt - dt.timedelta(days=1)
             while exp.weekday() >= 5:
                 exp -= dt.timedelta(days=1)
-            out[f"GOLDTEN{exp:%y%b}FUT".upper()] = {"token": f"SIM{i}", "expiry": exp}
+            out[f"{name}{exp:%y%b}FUT".upper()] = {"token": f"SIM{name}:{i}", "expiry": exp}
         return out
 
-    def contracts(self):
-        return self._contracts
+    def contracts(self, names=None):
+        out = {}
+        for n in names or ["GOLDTEN"]:
+            out[n] = self._make_contracts(self.t0_mkt.date(), n)
+            for sym, c in out[n].items():
+                if c["token"] not in self.history:      # same fake path, scaled per product
+                    base = self.history[f"SIMGOLDTEN:{c['token'].split(':')[1]}"]
+                    f = self.SIM_PRICE.get(n, 1.0)
+                    self.history[c["token"]] = [Bar(b.date, b.open * f, b.high * f, b.low * f, b.close * f) for b in base]
+                self._all[c["token"]] = sym
+        return out
 
     def _seed_history(self, day):
         px = self.price
@@ -280,8 +298,8 @@ class SimFeed:
         return []     # the fake market has no history to replay
 
     def ltp(self, trading_symbol, token):
-        i = int(token[3:])
-        return round(self.price * (1 + 0.006 * i), 0)
+        name, i = token[3:].split(":")
+        return round(self.price * self.SIM_PRICE.get(name, 1.0) * (1 + 0.006 * int(i)), 0)
 
     def step(self):
         """Advance the fake market by one tick (called by the sim stream thread)."""
@@ -295,9 +313,8 @@ class SimFeed:
             while self._cb:
                 self.step()
                 self.last_stream_tick = time.time()
-                for sym, c in self._contracts.items():
-                    if c["token"] in tokens:
-                        on_price(c["token"], self.ltp(sym, c["token"]))
+                for tok in tokens:
+                    on_price(tok, self.ltp(self._all.get(tok, ""), tok))
                 time.sleep(0.05)
         threading.Thread(target=run, daemon=True, name="sim-stream").start()
 

@@ -52,3 +52,8 @@ td.note { white-space: normal; min-width: 220px; color: var(--muted); }
 .log { margin: 0; height: 280px; overflow: auto; font: 12px/1.5 var(--mono); background: var(--bg);
   border: 1px solid var(--line); border-radius: 8px; padding: 10px; white-space: pre-wrap; word-break: break-word; }
 footer { text-align: center; color: var(--muted); font-size: 12px; padding: 8px 16px 28px; }
+
+.summary tbody tr { cursor: pointer; }
+.summary tbody tr:hover { background: color-mix(in srgb, var(--gold) 6%, transparent); }
+.summary tbody tr.sel { background: color-mix(in srgb, var(--gold) 14%, transparent); }
+.summary tbody tr.sel td:first-child { font-weight: 600; box-shadow: inset 3px 0 0 var(--gold); }

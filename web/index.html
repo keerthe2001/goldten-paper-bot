@@ -3,15 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Gold Ten Paper Desk</title>
+<title>MCX Paper Desk</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Fraunces:opsz,wght@9..144,600&display=swap">
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
 <header class="top">
   <div class="brand">
-    <h1>Gold Ten Paper Desk</h1>
+    <h1>MCX Paper Desk</h1>
     <span class="sub" id="contract">MCX GOLDTEN · —</span>
   </div>
   <div class="health">
@@ -21,6 +21,16 @@
 </header>
 
 <main>
+  <section class="card wide">
+    <h2>All strategies</h2>
+    <div class="tablewrap">
+      <table class="summary">
+        <thead><tr><th>Strategy</th><th>Status</th><th class="r">Price</th><th class="r">Open P/L</th><th class="r">Total P/L</th><th class="r">Equity</th></tr></thead>
+        <tbody id="summary"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
   <section class="price card">
     <div class="label">Last traded price</div>
     <div class="big num" id="ltp">—</div>
@@ -59,8 +69,8 @@
   </section>
 
   <section class="card wide" id="sheetCard" hidden>
-    <div class="row"><h2>Gold Ten Fut sheet</h2><a id="sheetLink" target="_blank" rel="noopener">Open in Google Sheets</a></div>
-    <iframe id="sheet" title="Gold Ten Fut tracking sheet" loading="lazy" width="100%" height="700"></iframe>
+    <div class="row"><h2 id="sheetTitle">Tracking sheet</h2><a id="sheetLink" target="_blank" rel="noopener">Open in Google Sheets</a></div>
+    <iframe id="sheet" title="Tracking sheet" loading="lazy" width="100%" height="700"></iframe>
   </section>
 
   <section class="card wide">
@@ -79,6 +89,6 @@
   </section>
 </main>
 <footer>Paper trading only. No real orders are placed.</footer>
-<script src="app.js?v=4"></script>
+<script src="app.js?v=5"></script>
 </body>
 </html>
