@@ -90,10 +90,10 @@ def test_gap_up_waits_for_first_15_minutes():
     assert kinds(ev) == ["GAP"] and e.pos is None                  # no entry at the open
     ev = ticks(e, NOV, [((9, 16), 130700)])                         # 09:15 high 130900 -> entry 131063.6
     assert kinds(ev) == ["GAP"] and e.pos is None
-    assert e.gap_entry[1] == pytest.approx(130900 * 1.00125)
+    assert e.gap_entry[1] == pytest.approx(130900 * 1.0012)
     ev = ticks(e, NOV, [((9, 40), 131100)])
     assert kinds(ev) == ["ENTRY"] and e.pos.gap_trade
-    G = 130900 * 1.00125
+    G = 130900 * 1.0012
     assert e.pos.entry == pytest.approx(G)                         # fills at the gap trigger
     assert e.pos.target == pytest.approx(G * 1.0125)               # gap rule: 1.25% target
 
@@ -159,15 +159,15 @@ def test_margin_is_dynamic_and_follows_price():
 
 def test_todays_case_gap_down_late_start_no_trade_above_0915_low():
     """20 Nov 2026: sell level 128,845, open 127,800 (gap down), 09:15 low 122,738.
-    Excel rule: sell only below 122,738 x 0.99875 = 122,585. At 124,402 there must be NO trade."""
+    Excel rule: sell only below 122,738 x 0.9988 = 122,591. At 124,402 there must be NO trade."""
     hist = bars([(138181, 131000), (137000, 130500), (135269, 129000), (134000, 129500)])
     e = engine()
     e.prepare_day(DAY, EXP, {NOV: hist})
     ev = ticks(e, NOV, [((9, 0), 127800), ((9, 7), 122738), ((9, 14), 124000), ((9, 34), 124402)])
     assert "ENTRY" not in kinds(ev)
-    assert e.gap_entry[-1] == pytest.approx(122738 * 0.99875)
+    assert e.gap_entry[-1] == pytest.approx(122738 * 0.9988)
     ev = ticks(e, NOV, [((10, 5), 122500)])
-    assert kinds(ev) == ["ENTRY"] and e.pos.entry == pytest.approx(122738 * 0.99875)
+    assert kinds(ev) == ["ENTRY"] and e.pos.entry == pytest.approx(122738 * 0.9988)
 
 
 def test_restart_same_day_restores_state_without_duplicate_trade():
@@ -200,7 +200,7 @@ def test_crossed_before_0910_follows_gap_rule():
     ev = ticks(e, NOV, [((9, 0), 129800), ((9, 6), 130500), ((9, 10), 130300)])
     assert kinds(ev) == ["GAP"] and e.gap_entry[1] == "wait"   # already beyond 130,156 at 09:10
     ev = ticks(e, NOV, [((9, 16), 130400)])
-    assert e.gap_entry[1] == pytest.approx(130500 * 1.00125)   # 15-minute high + 0.125%
+    assert e.gap_entry[1] == pytest.approx(130500 * 1.0012)   # 15-minute high + 0.12%
     ev = ticks(e, NOV, [((9, 30), 130700)])
     assert kinds(ev) == ["ENTRY"] and e.pos.gap_trade
 

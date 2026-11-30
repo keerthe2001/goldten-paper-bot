@@ -35,7 +35,7 @@ from dataclasses import dataclass, field, asdict
 from typing import Optional
 
 NORMAL = dict(T=0.015, M=0.015, B=0.0012, sl2_breakeven=False, sl2_days=4)
-GAP = dict(T=0.0125, M=0.0125, B=0.00125, sl2_breakeven=True, sl2_days=2)
+GAP = dict(T=0.0125, M=0.0125, B=0.0012, sl2_breakeven=True, sl2_days=2)
 
 
 @dataclass
@@ -554,6 +554,11 @@ class Engine:
         self.open_time = dt.time.fromisoformat(d["open_time"]) if d.get("open_time") else None
         self.placed = set(d.get("placed", []))
         self.official15 = set(d.get("official15", []))
+        h = self.first15.get(self.active) if self.active else None
+        if h:     # rules may have changed since this was saved (e.g. gap buffer): recompute from the candle
+            for side, v in self.gap_entry.items():
+                if isinstance(v, (int, float)):
+                    self.gap_entry[side] = h[0] * (1 + self.gap["B"]) if side == 1 else h[1] * (1 - self.gap["B"])
         return self.last_tick
 
     def load_state(self, d: dict):

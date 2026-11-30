@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 GOLD_NORMAL = dict(T=0.015, M=0.015, B=0.0012, sl2_breakeven=False, sl2_days=4)
-GOLD_GAP = dict(T=0.0125, M=0.0125, B=0.00125, sl2_breakeven=True, sl2_days=2)
+GOLD_GAP = dict(T=0.0125, M=0.0125, B=0.0012, sl2_breakeven=True, sl2_days=2)
 # The Gap Up / Gap Down sheets only say "replace the 4-day high/low with the first 15-minute
 # high/low"; no separate silver gap numbers exist, so silver keeps its normal percentages.
 SILVER_NORMAL = dict(T=0.02, M=0.02, B=0.0012, sl2_breakeven=False, sl2_days=4)
