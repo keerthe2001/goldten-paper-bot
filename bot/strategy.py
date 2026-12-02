@@ -221,6 +221,10 @@ class Engine:
         self.require_official15 = False          # live mode: gap levels wait for the exchange's candle
         self.official15: set = set()             # contracts whose first15 came from the exchange
         self.placed: set = set()                 # contracts whose 09:10 / 17:10 orders are placed
+        self.pre_ext: dict[str, list] = {}       # contract -> [high, low] from the open until order time
+        self.require_candles = False             # live mode: 09:10 decision waits for the exchange's candles
+        self.pre_checked: set = set()            # contracts whose 09:00-09:10 candles have been read
+        self.minute_ext: dict = {}               # (contract, minute) -> [high, low] seen so far (stream + candles)
 
     # ------------------------------------------------------------------ morning
     def prepare_day(self, day: dt.date, expiries: dict, bars: dict) -> list[Event]:
@@ -234,6 +238,7 @@ class Engine:
         self.last_tick = None
         self.open_time, self.placed = None, set()
         self.official15 = set()
+        self.pre_ext, self.pre_checked, self.minute_ext = {}, set(), {}
         self.active = pick_contract(day, expiries, self.roll_days, self.holidays)
         self.levels = {c: lv for c in bars if (lv := compute_levels(c, bars[c], self.normal["B"]))}
         if not self.active or self.active not in self.levels:
@@ -312,8 +317,17 @@ class Engine:
             h[0], h[1] = max(h[0], price), min(h[1], price)
         else:
             ev += self._resolve_gaps(iso, contract)
+        if not placed_time:
+            h = self.pre_ext.setdefault(contract, [price, price])
+            h[0], h[1] = max(h[0], price), min(h[1], price)
+        m = self.minute_ext.setdefault((contract, ts.strftime("%H:%M")), [price, price])
+        m[0], m[1] = max(m[0], price), min(m[1], price)
 
-        # O + 10 min: orders get placed; a level already crossed by now follows the gap rule
+        # O + 10 min: orders get placed; a level already crossed since the open follows the gap rule.
+        # Live, wait (up to 1 minute) for the exchange's 09:00-09:10 candles: the stream can miss a spike.
+        if placed_time and contract not in self.placed and self.require_candles \
+                and contract not in self.pre_checked and ts < O + self.PLACE_AFTER + dt.timedelta(minutes=1):
+            placed_time = False
         if placed_time and contract not in self.placed:
             self.placed.add(contract)
             ev += self._on_place(iso, contract, price)
@@ -359,22 +373,72 @@ class Engine:
         """Order placing time (09:10 / 17:10). Excel rule: a level the market already crossed since the
         open is treated like a gap (wait for the 15-minute candle)."""
         ev = []
+        hi, lo = self.pre_ext.get(contract, [price, price])
+        hi, lo = max(hi, price), min(lo, price)
+        ext = {1: hi, -1: lo}                    # furthest price each way since the open
         if contract == self.active and self.active in self.levels:
             lv = self.levels[contract]
             for side, lvl in ((1, lv.buy_entry), (-1, lv.sell_entry)):
                 if self.gap_entry[side] is None and not (self.pos and self.pos.side == side) \
-                        and self._beyond(side, price, lvl):
+                        and self._beyond(side, ext[side], lvl):
                     self.gap_entry[side] = "wait"
-                    ev.append(Event(iso, "GAP", contract, side, price=price,
-                                    note=f"Price {price:.0f} already beyond {'buy' if side == 1 else 'sell'} entry "
-                                         f"{lvl:.0f} at order time: gap rule, waiting for the 15-minute candle"))
+                    ev.append(Event(iso, "GAP", contract, side, price=ext[side],
+                                    note=f"Price reached {ext[side]:.0f}, beyond {'buy' if side == 1 else 'sell'} "
+                                         f"entry {lvl:.0f}, before order time: gap rule, waiting for the "
+                                         f"15-minute candle"))
         p = self.pos
         if p and contract == p.contract and p.sl is not None and self.gap_stop is None \
-                and self._beyond(-p.side, price, p.sl):
+                and self._beyond(-p.side, ext[-p.side], p.sl):
             self.gap_stop = "wait"
-            ev.append(Event(iso, "GAP", contract, p.side, price=price, trade=p.opened,
-                            note=f"Price {price:.0f} already beyond stop-loss {p.sl:.0f} at order time: "
+            ev.append(Event(iso, "GAP", contract, p.side, price=ext[-p.side], trade=p.opened,
+                            note=f"Price reached {ext[-p.side]:.0f}, beyond stop-loss {p.sl:.0f}, before order time: "
                                  f"stop moves to the 15-minute candle"))
+        return ev
+
+    def add_candle(self, now: dt.datetime, contract: str, start: dt.datetime, minutes: int,
+                   high: float, low: float) -> list[Event]:
+        """An official exchange candle (1- or 5-minute) that has just closed. Any high or low the live
+        stream missed is applied now: before order time it counts toward the gap decision, after it the
+        missed price is run through the normal rules (entry / target / stop fill at their exact levels)."""
+        ev = []
+        if self.day is None or start.date() != self.day or not self.open_time:
+            return ev
+        O = dt.datetime.combine(self.day, self.open_time)
+        end = start + dt.timedelta(minutes=minutes)
+        if end <= O:
+            return ev
+        if end <= O + self.PLACE_AFTER:
+            h = self.pre_ext.setdefault(contract, [high, low])
+            h[0], h[1] = max(h[0], high), min(h[1], low)
+            if contract not in self.official15 and end <= O + self.GAP_CANDLE:
+                f = self.first15.setdefault(contract, [high, low])
+                f[0], f[1] = max(f[0], high), min(f[1], low)
+            return ev
+        # what was already seen (stream + earlier candles) in this candle's minutes
+        seen_hi = seen_lo = None
+        for i in range(minutes):
+            m = self.minute_ext.get((contract, (start + dt.timedelta(minutes=i)).strftime("%H:%M")))
+            if m:
+                seen_hi = m[0] if seen_hi is None else max(seen_hi, m[0])
+                seen_lo = m[1] if seen_lo is None else min(seen_lo, m[1])
+        missed = []
+        if seen_hi is None or high > seen_hi:
+            missed.append(high)
+        if seen_lo is None or low < seen_lo:
+            missed.append(low)
+        if not missed:
+            return ev
+        last = self.last_price.get(contract)
+        key = (contract, start.strftime("%H:%M"))
+        for px in missed:
+            e = self.on_tick(now, contract, px)
+            for x in e:
+                x.note += f" [missed by live feed; exchange {minutes}-min candle {start:%H:%M}]"
+            ev += e
+        m = self.minute_ext.setdefault(key, [high, low])     # remember: the 5-minute check won't repeat it
+        m[0], m[1] = max(m[0], high), min(m[1], low)
+        if last is not None:        # back to the real current price
+            self.last_price[contract] = last
         return ev
 
     def set_official15(self, contract, high, low):
@@ -537,7 +601,8 @@ class Engine:
                                   entries_today={str(k): v for k, v in self.entries_today.items()},
                                   last_price=self.last_price,
                                   open_time=self.open_time.isoformat() if self.open_time else None,
-                                  placed=sorted(self.placed), official15=sorted(self.official15)))
+                                  placed=sorted(self.placed), official15=sorted(self.official15),
+                                  pre_ext=self.pre_ext, pre_checked=sorted(self.pre_checked)))
 
     def restore_intraday(self, d: dict | None) -> str | None:
         """After prepare_day(): if the saved state is from today, put back today's open, 09:15 candle,
@@ -554,6 +619,8 @@ class Engine:
         self.open_time = dt.time.fromisoformat(d["open_time"]) if d.get("open_time") else None
         self.placed = set(d.get("placed", []))
         self.official15 = set(d.get("official15", []))
+        self.pre_ext = d.get("pre_ext", {})
+        self.pre_checked = set(d.get("pre_checked", []))
         h = self.first15.get(self.active) if self.active else None
         if h:     # rules may have changed since this was saved (e.g. gap buffer): recompute from the candle
             for side, v in self.gap_entry.items():

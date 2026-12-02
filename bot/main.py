@@ -68,6 +68,8 @@ class Strat:
                              roll_time=dt.time.fromisoformat(env("ROLL_TIME", "21:00")),
                              holidays=bot.holidays, normal=prod.normal, gap=prod.gap)
         self.engine.require_official15 = bot.mode == "live"
+        self.engine.require_candles = bot.mode == "live"
+        self.candle_done: dict = {}       # (contract, minutes) -> start of the last candle applied
         self.engine.load_state(st.get(self.k("engine_state")))
         tab = env("GOOGLE_SHEET_TAB", prod.sheet_tab) if prod.id == "GOLDTEN" else prod.sheet_tab
         self.sheets = Sheets(env("GOOGLE_CREDS_FILE"), env("GOOGLE_SHEET_ID"), tab,
@@ -190,6 +192,63 @@ class Bot:
                 log.warning("[%s] No official 15-minute candle for %s by %s; using own prices", st.id, sym,
                             (O + dt.timedelta(minutes=17)).strftime("%H:%M"))
 
+    def check_candles(self, st: Strat, now: dt.datetime):
+        """The live stream sends about one price a second and can miss a short spike. Every minute (and every
+        5 minutes as a second check) read the exchange's own candle that just closed and apply any high or
+        low the stream missed. At order time (09:10 / 17:10) read 09:00-09:10 first for the gap decision."""
+        e = st.engine
+        if self.mode != "live" or not e.open_time or not e.day:
+            return
+        O = dt.datetime.combine(e.day, e.open_time)
+        place = O + e.PLACE_AFTER
+        if now < O + dt.timedelta(minutes=1, seconds=3):
+            return
+        if time.time() - getattr(st, "_last_candle_try", 0) < 8:
+            return
+        st._last_candle_try = time.time()
+        for sym in list(st.needed):
+            tok = st.contracts.get(sym, {}).get("token")
+            if not tok:
+                continue
+            # 1) order-time gap decision: 09:00-09:10 candles (1-min and 5-min)
+            if sym not in e.pre_checked and now >= place:
+                try:
+                    complete = False
+                    for mins in (1, 5):
+                        got = self.feed.candles(tok, mins, O, place)
+                        for s, (h, l) in got.items():
+                            e.add_candle(now, sym, s, mins, h, l)
+                        complete |= (place - dt.timedelta(minutes=mins)) in got   # last candle before 09:10 is out
+                    if not complete and now < place + dt.timedelta(seconds=50):
+                        continue                      # not published yet: try again in a few seconds
+                    e.pre_checked.add(sym)
+                    hi, lo = e.pre_ext.get(sym, [None, None])
+                    log.info("[%s] Exchange candles %s-%s for %s: high %s low %s", st.id, O.strftime("%H:%M"),
+                             place.strftime("%H:%M"), sym, hi, lo)
+                except Exception as exc:
+                    log.warning("[%s] Order-time candles for %s not available (%s)", st.id, sym, exc)
+                    if now >= place + dt.timedelta(minutes=1):
+                        e.pre_checked.add(sym)        # placement no longer waits; stream prices are used
+            # 2) every closed 1-minute and 5-minute candle since the last one applied
+            for mins in (1, 5):
+                end = now.replace(second=0, microsecond=0)
+                end -= dt.timedelta(minutes=end.minute % mins)
+                last = st.candle_done.get((sym, mins))
+                start = max(last + dt.timedelta(minutes=mins) if last else end - dt.timedelta(minutes=mins), O)
+                if start >= end or now < end + dt.timedelta(seconds=3):
+                    continue
+                try:
+                    got = self.feed.candles(tok, mins, start, end)
+                except Exception as exc:
+                    log.warning("[%s] %d-min candle %s not available (%s)", st.id, mins, sym, exc)
+                    continue
+                for s in sorted(got):
+                    h, l = got[s]
+                    self.handle(st, e.add_candle(now, sym, s, mins, h, l))
+                    st.candle_done[(sym, mins)] = s
+                if not got and now > end + dt.timedelta(minutes=2):
+                    st.candle_done[(sym, mins)] = end - dt.timedelta(minutes=mins)   # skip a candle Angel never sent
+
     def replay(self, st: Strat, start: dt.datetime, end: dt.datetime):
         from .feed import candles_to_ticks
         merged = []
@@ -202,6 +261,7 @@ class Bot:
         if not merged:
             return
         st.engine.official15.update(st.needed)    # 1-minute candles carry the true highs and lows
+        st.engine.pre_checked.update(st.needed)
         log.info("[%s] Replaying %d prices from %s to %s", st.id, len(merged), start.strftime("%H:%M"),
                  end.strftime("%H:%M"))
         for t, sym, px in merged:
@@ -309,6 +369,7 @@ class Bot:
             time.sleep(3)
         for st in self.strats.values():
             self.fetch_official15(st, self.feed.now())
+            self.check_candles(st, self.feed.now())
         self.beat()
 
 

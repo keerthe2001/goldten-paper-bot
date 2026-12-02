@@ -163,6 +163,16 @@ class AngelFeed:
                 return float(h), float(l), float(o)
         return None
 
+    def candles(self, token, minutes: int, start: dt.datetime, end: dt.datetime):
+        """Official 1- or 5-minute candles {start_time: (high, low)} in [start, end), straight from the exchange data."""
+        iv = {1: "ONE_MINUTE", 5: "FIVE_MINUTE"}[minutes]
+        out = {}
+        for ts, o, h, l, c, *_ in self._candles(token, iv, start, end):
+            t = dt.datetime.fromisoformat(ts).replace(tzinfo=None)
+            if start <= t < end:
+                out[t] = (float(h), float(l))
+        return out
+
     def minute_candles(self, token, start: dt.datetime, end: dt.datetime):
         """1-minute candles [(time, o, h, l, c)] between start and end, used to replay a missed morning."""
         out = []
@@ -296,6 +306,9 @@ class SimFeed:
 
     def minute_candles(self, token, start, end):
         return []     # the fake market has no history to replay
+
+    def candles(self, token, minutes, start, end):
+        return {}
 
     def ltp(self, trading_symbol, token):
         name, i = token[3:].split(":")

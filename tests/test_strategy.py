@@ -188,10 +188,43 @@ def test_restart_same_day_restores_state_without_duplicate_trade():
 def test_no_entry_before_0910_order_time():
     e = engine()
     e.prepare_day(DAY, EXP, {NOV: HIST})
-    ev = ticks(e, NOV, [((9, 0), 129000), ((9, 5), 130300), ((9, 10), 129900)])
-    assert "ENTRY" not in kinds(ev)                       # 09:05 cross ignored: orders not placed yet
+    ev = ticks(e, NOV, [((9, 0), 129000), ((9, 10), 129900)])
+    assert "ENTRY" not in kinds(ev) and "GAP" not in kinds(ev)
     ev = ticks(e, NOV, [((9, 40), 129950), ((10, 0), 130200)])
     assert kinds(ev) == ["ENTRY"] and e.pos.entry == pytest.approx(130000 * 1.0012)
+
+
+def test_spike_before_0910_that_falls_back_is_still_a_gap():
+    """30 Nov 2026: price touched the buy level before 09:10, was back below at 09:10.
+    Rule (mentor): moved before 09:10 -> gap rule, buy above the 15-minute high + 0.12%."""
+    e = engine()
+    e.prepare_day(DAY, EXP, {NOV: HIST})
+    ev = ticks(e, NOV, [((9, 0), 129000), ((9, 5), 130300), ((9, 10), 129900)])
+    assert kinds(ev) == ["GAP"] and e.gap_entry[1] == "wait"
+    ticks(e, NOV, [((9, 16), 129950)])
+    assert e.gap_entry[1] == pytest.approx(130300 * 1.0012)
+    ev = ticks(e, NOV, [((10, 0), 130200)])
+    assert "ENTRY" not in kinds(ev)                       # 130,156 no longer the trigger
+
+
+def test_exchange_candle_catches_spike_the_stream_missed():
+    e = engine()
+    e.require_candles = True
+    e.prepare_day(DAY, EXP, {NOV: HIST})
+    ev = ticks(e, NOV, [((9, 0), 129000), ((9, 10), 129900)])
+    assert "GAP" not in kinds(ev) and NOV not in e.placed   # waits for the 09:00-09:10 candles
+    e.add_candle(t(9, 10, 2), NOV, t(9, 5), 5, 130300, 129500)   # exchange: high 130,300 at 09:05-09:10
+    e.pre_checked.add(NOV)
+    ev = ticks(e, NOV, [((9, 10), 129900)])
+    assert kinds(ev) == ["GAP"]
+    # after order time: a missed spike through an entry fills at the level
+    e2 = engine()
+    e2.prepare_day(DAY, EXP, {NOV: HIST})
+    ticks(e2, NOV, [((9, 0), 129000), ((9, 10), 129000), ((10, 0), 130100)])
+    ev = e2.add_candle(t(10, 1, 2), NOV, t(10, 0), 1, 130180, 130050)
+    assert kinds(ev) == ["ENTRY"] and e2.pos.entry == pytest.approx(130000 * 1.0012)
+    assert e2.last_price[NOV] == 130100                     # current price restored
+    assert e2.add_candle(t(10, 5, 2), NOV, t(10, 0), 5, 130180, 130050) == []   # 5-min check: nothing new
 
 
 def test_crossed_before_0910_follows_gap_rule():
@@ -231,7 +264,7 @@ def test_flip_stop2_and_sell_entry_trigger_together():
 def test_second_session_only_day_uses_1700_timing():
     e = engine()
     e.prepare_day(DAY, EXP, {NOV: HIST})
-    ev = ticks(e, NOV, [((17, 0), 129000), ((17, 5), 130300)])
+    ev = ticks(e, NOV, [((17, 0), 129000), ((17, 5), 129900)])
     assert e.open_time == dt.time(17, 0) and "ENTRY" not in kinds(ev)
     ev = ticks(e, NOV, [((17, 10), 129900), ((18, 0), 130200)])
     assert kinds(ev) == ["ENTRY"]
