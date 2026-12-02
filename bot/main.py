@@ -22,6 +22,7 @@ from .feed import AngelFeed, AuthError, SimFeed
 from .notify import Sheets, Telegram
 from .store import Store
 from .products import PRODUCTS, key
+from .ticklog import TickLog
 from .strategy import Bar, Engine, Wallet, pick_contract
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -99,6 +100,7 @@ class Bot:
         ids = [x.strip().upper() for x in (env("STRATEGIES", ",".join(PRODUCTS)) or "").split(",") if x.strip()]
         self.strats = {i: Strat(self, PRODUCTS[i]) for i in ids if i in PRODUCTS}
         self.ticks: queue.Queue = queue.Queue()
+        self.ticklog = TickLog(ROOT / env("TICK_DB_PATH", "data/ticks.db"))
         self.prepared_day: dt.date | None = None
         self.session_state = "starting"
         self.token_to_symbol: dict[str, str] = {}
@@ -157,6 +159,10 @@ class Bot:
                 start = dt.datetime.fromisoformat(resume) + dt.timedelta(seconds=1) if resume \
                     else dt.datetime.combine(day, dt.time(9, 0))
                 self.replay(st, start, now)
+        try:
+            self.ticklog.prune(env("TICK_DAYS", 30, int), day)
+        except Exception as exc:
+            log.warning("Tick log cleanup failed: %s", exc)
         self.feed.stop_stream()
         self.feed.start_stream(list(self.token_to_symbol), lambda tok, px: self.ticks.put((tok, px)))
         self.prepared_day = day
@@ -257,6 +263,7 @@ class Bot:
                 log.warning("[%s] 15-minute candle for %s not available yet (%s)", st.id, sym, exc)
             if c:
                 hi, lo, _ = c
+                self.ticklog.candle(now, sym, O, 15, hi, lo, "first15")
                 own = e.first15.get(sym)
                 e.set_official15(sym, hi, lo)
                 log.info("[%s] Official 15-minute candle %s: H %.0f L %.0f (own prices: %s)", st.id, sym, hi, lo,
@@ -291,6 +298,7 @@ class Bot:
                     for mins in (1, 5):
                         got = self.feed.candles(tok, mins, O, place)
                         for s, (h, l) in got.items():
+                            self.ticklog.candle(now, sym, s, mins, h, l, "order-time")
                             e.add_candle(now, sym, s, mins, h, l)
                         complete |= (place - dt.timedelta(minutes=mins)) in got   # last candle before 09:10 is out
                     if not complete and now < place + dt.timedelta(seconds=50):
@@ -318,6 +326,7 @@ class Bot:
                     continue
                 for s in sorted(got):
                     h, l = got[s]
+                    self.ticklog.candle(now, sym, s, mins, h, l, "check")
                     self.handle(st, e.add_candle(now, sym, s, mins, h, l))
                     st.candle_done[(sym, mins)] = s
                 if not got and now > end + dt.timedelta(minutes=2):
@@ -350,6 +359,10 @@ class Bot:
         if not force and time.time() - self.last_beat < 3:
             return
         self.last_beat = time.time()
+        try:
+            self.ticklog.flush()
+        except Exception as exc:
+            log.warning("Tick log write failed: %s", exc)
         stream_age = time.time() - getattr(self.feed, "last_stream_tick", 0)
         self.store.set("heartbeat", {
             "market_time": self.feed.now().isoformat(timespec="seconds"),
@@ -428,6 +441,7 @@ class Bot:
                 if sym and px > 0:
                     got = True
                     self.tick_count += 1
+                    self.ticklog.tick(self.feed.now(), sym, px, "stream")
                     st = self.symbol_to_strat[sym]
                     self.handle(st, st.engine.on_tick(self.feed.now(), sym, px))
         except queue.Empty:
@@ -443,6 +457,7 @@ class Bot:
                     log.warning("[%s] LTP %s failed: %s", st.id, sym, exc)
                     continue
                 self.tick_count += 1
+                self.ticklog.tick(self.feed.now(), sym, px, "poll")
                 self.handle(st, st.engine.on_tick(self.feed.now(), sym, px))
             time.sleep(3)
         for st in self.strats.values():
