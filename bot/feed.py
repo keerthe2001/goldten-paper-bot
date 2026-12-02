@@ -163,6 +163,26 @@ class AngelFeed:
                 return float(h), float(l), float(o)
         return None
 
+    def quote(self, token):
+        """Exchange's own figures for the current (or just-closed) session: (open, high, low, close)."""
+        def _do():
+            res = self.api.getMarketData("FULL", {"MCX": [token]})
+            rows = (res or {}).get("data", {}).get("fetched") or []
+            if not res or not res.get("status") or not rows:
+                raise RuntimeError(res.get("message") if res else "empty response")
+            q = rows[0]
+            return float(q["open"]), float(q["high"]), float(q["low"]), float(q["ltp"])
+        return _retry(_do, f"Quote {token}")
+
+    def hourly_bar(self, token, day: dt.date):
+        """The day's open/high/low/close rebuilt from that day's hourly candles (None if Angel has none)."""
+        rows = self._candles(token, "ONE_HOUR", dt.datetime.combine(day, dt.time(9, 0)),
+                             dt.datetime.combine(day, dt.time(23, 59)))
+        rows = [r for r in rows if dt.datetime.fromisoformat(r[0]).date() == day]
+        if not rows:
+            return None
+        return (float(rows[0][1]), max(float(r[2]) for r in rows), min(float(r[3]) for r in rows), float(rows[-1][4]))
+
     def candles(self, token, minutes: int, start: dt.datetime, end: dt.datetime):
         """Official 1- or 5-minute candles {start_time: (high, low)} in [start, end), straight from the exchange data."""
         iv = {1: "ONE_MINUTE", 5: "FIVE_MINUTE"}[minutes]
@@ -309,6 +329,12 @@ class SimFeed:
 
     def candles(self, token, minutes, start, end):
         return {}
+
+    def quote(self, token):
+        raise RuntimeError("no quotes in the fake market")
+
+    def hourly_bar(self, token, day):
+        return None
 
     def ltp(self, trading_symbol, token):
         name, i = token[3:].split(":")

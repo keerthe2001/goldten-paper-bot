@@ -22,7 +22,7 @@ from .feed import AngelFeed, AuthError, SimFeed
 from .notify import Sheets, Telegram
 from .store import Store
 from .products import PRODUCTS, key
-from .strategy import Engine, Wallet, pick_contract
+from .strategy import Bar, Engine, Wallet, pick_contract
 
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
@@ -140,7 +140,7 @@ class Bot:
             active = pick_contract(day, expiries, e.roll_days, self.holidays)
             st.needed = ({active} | ({e.pos.contract} if e.pos else set())) - {None}
             st.needed &= set(st.contracts)
-            bars = {s: self.feed.daily_bars(st.contracts[s]["token"], day) for s in st.needed}
+            bars = {s: self.daily_bars(st, s, day) for s in st.needed}
             self.handle(st, e.prepare_day(day, expiries, bars))
             if e.pos:     # daily stop-loss trail -> tracking sheet (H / K columns)
                 lv = e.levels.get(e.pos.contract)
@@ -161,6 +161,80 @@ class Bot:
         self.feed.start_stream(list(self.token_to_symbol), lambda tok, px: self.ticks.put((tok, px)))
         self.prepared_day = day
         self.session_state = "open"
+
+    # ------------------------------------------------------------------ daily highs / lows
+    # Angel's ONE_DAY candles are wrong for some contracts (Gold Ten, silver: off by Rs 1,000-7,000 on
+    # 2 Dec 2026). So the bot keeps its OWN daily record: at each session close it saves the exchange's
+    # open/high/low/close from the live quote, cross-checked against that day's hourly candles.
+    def saved_bars(self, sym):
+        return self.store.get(f"bars:{sym}", {})       # {"2026-12-02": [o, h, l, c, source]}
+
+    def record_day(self, st: Strat, sym: str, day: dt.date):
+        tok = st.contracts.get(sym, {}).get("token")
+        if not tok:
+            return
+        q = hb = None
+        try:
+            q = self.feed.quote(tok)
+        except Exception as exc:
+            log.warning("[%s] Day record %s %s: live quote failed (%s)", st.id, sym, day, exc)
+        try:
+            hb = self.feed.hourly_bar(tok, day)
+        except Exception as exc:
+            log.warning("[%s] Day record %s %s: hourly candles failed (%s)", st.id, sym, day, exc)
+        bar, src = (q, "quote") if q else (hb, "hourly") if hb else (None, None)
+        if not bar:
+            log.error("[%s] Day record %s %s: NO DATA (quote and hourly both missing)", st.id, sym, day)
+            self.tg.send(f"⚠️ {st.p.label}: could not record {day} high/low for {sym}. Check the log.")
+            return
+        check = "hourly check: none"
+        if q and hb:
+            ok = abs(q[1] - hb[1]) <= q[1] * 0.0005 and abs(q[2] - hb[2]) <= q[2] * 0.0005
+            check = "hourly check OK" if ok else f"HOURLY MISMATCH: hourly H {hb[1]:.0f} L {hb[2]:.0f}"
+            if not ok:
+                self.tg.send(f"⚠️ {st.p.label} {day}: quote H {q[1]:.0f} L {q[2]:.0f} vs hourly "
+                             f"H {hb[1]:.0f} L {hb[2]:.0f}. Using the quote; please check.")
+        d = self.saved_bars(sym)
+        d[day.isoformat()] = [*bar, src]
+        self.store.set(f"bars:{sym}", dict(sorted(d.items())[-40:]))
+        log.info("[%s] Saved %s %s: O %.0f H %.0f L %.0f C %.0f (from %s; %s)", st.id, sym, day,
+                 *bar, src, check)
+
+    def daily_bars(self, st: Strat, sym: str, day: dt.date):
+        """Bars before `day` for the 4-day / 2-day levels. Order of trust: the bot's own saved record,
+        then that day's hourly candles, then (last resort, logged as a warning) Angel's daily candle."""
+        tok = st.contracts[sym]["token"]
+        angel = {b.date: b for b in self.feed.daily_bars(tok, day)}
+        saved = self.saved_bars(sym)
+        days = sorted(angel)[-6:]
+        out = []
+        for dd in days:
+            s = saved.get(dd.isoformat())
+            if s:
+                out.append((Bar(dd, *s[:4]), s[4]))
+                continue
+            hb = None
+            try:
+                hb = self.feed.hourly_bar(tok, dd)
+            except Exception as exc:
+                log.warning("[%s] Hourly candles %s %s failed (%s)", st.id, sym, dd, exc)
+            if hb:
+                out.append((Bar(dd, *hb), "hourly"))
+            else:
+                out.append((angel[dd], "ANGEL DAILY (unverified)"))
+                log.warning("[%s] %s %s: no saved or hourly data, using Angel's daily candle", st.id, sym, dd)
+        for b, src in out[-4:]:
+            a = angel.get(b.date)
+            diff = f" | Angel daily H {a.high:.0f} L {a.low:.0f}" if a and (a.high != b.high or a.low != b.low) else ""
+            log.info("[%s] Day %s %s: H %.0f L %.0f (%s)%s", st.id, sym, b.date, b.high, b.low, src, diff)
+        bars = [b for b, _ in out]
+        if len(bars) >= 4:
+            b4, b2 = bars[-4:], bars[-2:]
+            hh4, ll4 = max(x.high for x in b4), min(x.low for x in b4)
+            log.info("[%s] Levels %s for %s: 4DHH %.0f 4DLL %.0f 2DHH %.0f 2DLL %.0f -> buy %.0f sell %.0f",
+                     st.id, sym, day, hh4, ll4, max(x.high for x in b2), min(x.low for x in b2),
+                     hh4 * (1 + st.p.normal["B"]), ll4 * (1 - st.p.normal["B"]))
+        return bars
 
     def fetch_official15(self, st: Strat, now: dt.datetime):
         """After the first 15 minutes, take the exchange's candle (needed for gap entries / gap stops)."""
@@ -329,6 +403,10 @@ class Bot:
         trading_day = day.weekday() < 5 and day not in self.holidays
         if not trading_day or now.time() < dt.time(8, 45) or now.time() >= close:
             if self.session_state == "open":
+                if trading_day and now.time() >= close and self.mode == "live":
+                    for st in self.strats.values():       # save today's exchange high/low/open/close
+                        for sym in st.needed:
+                            self.record_day(st, sym, day)
                 self.feed.stop_stream()
                 for st in self.strats.values():
                     self.store.set(st.k("engine_state"), st.engine.save_state())
