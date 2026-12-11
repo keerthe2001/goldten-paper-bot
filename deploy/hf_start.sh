@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start script on Hugging Face: restore data, then run the bot (auto-restart) and the dashboard.
+# Start script for a free cloud host (Render or Hugging Face): restore data, then run the bot (auto-restart) and the dashboard.
 # Settings come from the Space's "Variables and secrets" (never from files in the repo).
 cd "$(dirname "$0")/.."
 mkdir -p data logs secrets
@@ -17,4 +17,4 @@ python -m bot.backup restore            # bring back trades, wallet, levels and 
     echo "bot exited, restarting in 10 s"; sleep 10
   done ) &
 
-exec uvicorn api.main:app --host 0.0.0.0 --port 7860
+exec uvicorn api.main:app --host 0.0.0.0 --port "${PORT:-7860}"   # Render sets PORT
