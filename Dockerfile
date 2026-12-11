@@ -6,6 +6,7 @@ WORKDIR /home/user/app
 COPY --chown=user requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY --chown=user . .
+RUN mkdir -p data logs secrets && chown -R user:user /home/user/app
 USER user
 EXPOSE 7860
 CMD ["bash", "deploy/hf_start.sh"]
