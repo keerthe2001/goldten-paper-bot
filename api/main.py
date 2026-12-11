@@ -15,8 +15,12 @@ from collections import deque
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Query
-from fastapi.responses import FileResponse, StreamingResponse
+import base64
+import secrets as _secrets
+
+from fastapi import FastAPI, Query, Request
+from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 
 from bot.products import PRODUCTS, key
 from bot.store import Store
@@ -28,6 +32,29 @@ LOG = ROOT / os.getenv("LOG_DIR", "logs") / "bot.log"
 STALE_AFTER = 20  # seconds without a heartbeat -> bot shown as stopped
 
 app = FastAPI(title="MCX Paper Bot API")
+DASH_USER, DASH_PASS = os.getenv("DASH_USER"), os.getenv("DASH_PASS")
+
+
+@app.middleware("http")
+async def password(request: Request, call_next):
+    """Optional login for the dashboard (DASH_USER / DASH_PASS). /healthz stays open for the keep-awake pinger."""
+    if DASH_USER and DASH_PASS and request.url.path != "/healthz":
+        ok = False
+        h = request.headers.get("authorization", "")
+        if h.startswith("Basic "):
+            try:
+                u, _, p = base64.b64decode(h[6:]).decode().partition(":")
+                ok = _secrets.compare_digest(u, DASH_USER) and _secrets.compare_digest(p, DASH_PASS)
+            except Exception:
+                ok = False
+        if not ok:
+            return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="Paper bot"'})
+    return await call_next(request)
+
+
+@app.get("/healthz")
+def healthz():
+    return PlainTextResponse("ok")
 
 
 def store() -> Store | None:
@@ -140,3 +167,8 @@ def static(name: str):
     if path.parent == WEB.resolve() and path.is_file():
         return FileResponse(path)
     return FileResponse(WEB / "index.html")
+
+
+# The dashboard itself (on the old server Nginx served these files; on Hugging Face this does).
+if os.getenv("SERVE_WEB", "1") == "1":
+    app.mount("/", StaticFiles(directory=ROOT / "web", html=True), name="web")

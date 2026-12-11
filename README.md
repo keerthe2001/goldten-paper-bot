@@ -1,3 +1,13 @@
+---
+title: MCX Paper Bot
+emoji: 📈
+colorFrom: yellow
+colorTo: gray
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # Gold Ten Paper Bot
 
 Paper-trades the course's MCX Gold Ten breakout strategy on live prices, with a

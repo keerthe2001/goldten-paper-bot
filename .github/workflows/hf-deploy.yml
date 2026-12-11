@@ -1,0 +1,22 @@
+# Every push to main is copied to the Hugging Face Space, which rebuilds and restarts the bot
+# (it restores its data first, so nothing is lost). Needs repo secrets HF_TOKEN and HF_SPACE.
+name: Deploy to Hugging Face
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Run the rule tests
+        run: pip install -q -r requirements.txt && python -m pytest -q tests/test_strategy.py
+      - name: Push to the Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_SPACE: ${{ secrets.HF_SPACE }}
+        run: |
+          git push --force "https://user:${HF_TOKEN}@huggingface.co/spaces/${HF_SPACE}" HEAD:main

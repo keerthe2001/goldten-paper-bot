@@ -22,6 +22,7 @@ from .feed import AngelFeed, AuthError, SimFeed
 from .notify import Sheets, Telegram
 from .store import Store
 from .products import PRODUCTS, key
+from . import backup
 from .ticklog import TickLog
 from .strategy import Bar, Engine, Wallet, pick_contract
 
@@ -107,6 +108,7 @@ class Bot:
         self.symbol_to_strat: dict[str, Strat] = {}
         self.last_beat = 0.0
         self.tick_count = 0
+        self.last_backup = time.time()
 
     # ------------------------------------------------------------------ events
     def handle(self, st: Strat, events):
@@ -242,6 +244,20 @@ class Bot:
                      hh4 * (1 + st.p.normal["B"]), ll4 * (1 - st.p.normal["B"]))
         return bars
 
+    def run_backup(self, day):
+        """Copy the data to Hugging Face in the background (never slows the trading loop)."""
+        import threading
+
+        def _go():
+            try:
+                self.ticklog.flush()
+                backup.save_db(ROOT / env("DB_PATH", "data/goldten.db"))
+                if day:
+                    backup.save_day(ROOT / env("TICK_DB_PATH", "data/ticks.db"), ROOT / env("LOG_DIR", "logs"), day)
+            except Exception as exc:
+                log.warning("Backup to Hugging Face failed: %s", exc)
+        threading.Thread(target=_go, daemon=True).start()
+
     def fetch_official15(self, st: Strat, now: dt.datetime):
         """After the first 15 minutes, take the exchange's candle (needed for gap entries / gap stops)."""
         e = st.engine
@@ -363,6 +379,9 @@ class Bot:
             self.ticklog.flush()
         except Exception as exc:
             log.warning("Tick log write failed: %s", exc)
+        if backup.enabled() and time.time() - self.last_backup > 600:     # cloud copy every 10 min
+            self.last_backup = time.time()
+            self.run_backup(day=None)
         stream_age = time.time() - getattr(self.feed, "last_stream_tick", 0)
         self.store.set("heartbeat", {
             "market_time": self.feed.now().isoformat(timespec="seconds"),
@@ -423,6 +442,8 @@ class Bot:
                 self.feed.stop_stream()
                 for st in self.strats.values():
                     self.store.set(st.k("engine_state"), st.engine.save_state())
+                if trading_day and now.time() >= close:
+                    self.run_backup(day=day)            # end of day: database + prices + log
                     log.info("[%s] Session closed for %s. Equity %.0f", st.id, day,
                              st.engine.snapshot()["wallet"]["equity"])
             self.session_state = "closed" if trading_day else "holiday"
