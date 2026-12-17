@@ -10,6 +10,8 @@ import datetime as dt
 import logging
 import os
 import queue
+
+import requests
 import sys
 import time
 from logging.handlers import RotatingFileHandler
@@ -404,7 +406,26 @@ class Bot:
                                       snap["unrealized"], w["charges"], st.id)
 
     # ------------------------------------------------------------------ loop
+    def keep_awake(self):
+        """Free hosts (Render) sleep after 15 min without visits, which would stop the bot too.
+        Visit our own public /healthz every 5 minutes so it never sleeps (RENDER_EXTERNAL_URL is set by Render)."""
+        import threading
+        url = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("KEEP_AWAKE_URL")
+        if not url:
+            return
+
+        def _loop():
+            while True:
+                try:
+                    requests.get(url.rstrip("/") + "/healthz", timeout=30)
+                except Exception as exc:
+                    log.warning("Keep-awake ping failed: %s", exc)
+                time.sleep(300)
+        threading.Thread(target=_loop, daemon=True).start()
+        log.info("Keep-awake: pinging %s/healthz every 5 minutes", url.rstrip("/"))
+
     def run(self):
+        self.keep_awake()
         log.info("Bot starting in %s mode: %s", self.mode, ", ".join(self.strats))
         self.tg.send(f"Paper bot started ({self.mode}): {', '.join(st.p.label for st in self.strats.values())}")
         while True:
