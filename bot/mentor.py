@@ -244,12 +244,17 @@ class MentorFeed:
     async def _find_channel(self, client):
         ch = self.channel.strip()
         try:
-            if ch.lstrip("-").isdigit():
-                return await client.get_entity(int(ch))
             if ch.startswith("@") or "t.me/" in ch:
                 return await client.get_entity(ch)
+            # a fresh login knows no ids yet, so look through the chats: match the id written with or
+            # without the "-100" prefix / minus sign, or the exact title
+            digits = ch.lstrip("-")
+            if digits.startswith("100") and len(digits) > 12:
+                digits = digits[3:]
             async for d in client.iter_dialogs():
-                if (d.name or "").strip().lower() == ch.lower():
+                ids = {str(d.id).lstrip("-"), str(getattr(d.entity, "id", ""))}
+                if (digits.isdigit() and (digits in ids or ("100" + digits) in ids)) \
+                        or (d.name or "").strip().lower() == ch.lower():
                     return d.entity
         except Exception as exc:
             self.error = f"channel {ch!r}: {exc}"
