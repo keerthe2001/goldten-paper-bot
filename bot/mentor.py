@@ -249,12 +249,11 @@ class MentorFeed:
             # a fresh login knows no ids yet, so look through the chats: match the id written with or
             # without the "-100" prefix / minus sign, or the exact title
             digits = ch.lstrip("-")
-            if digits.startswith("100") and len(digits) > 12:
-                digits = digits[3:]
+            want = {digits, digits[3:] if digits.startswith("100") else digits, "100" + digits} \
+                if digits.isdigit() else set()
             async for d in client.iter_dialogs():
                 ids = {str(d.id).lstrip("-"), str(getattr(d.entity, "id", ""))}
-                if (digits.isdigit() and (digits in ids or ("100" + digits) in ids)) \
-                        or (d.name or "").strip().lower() == ch.lower():
+                if (want & ids) or (d.name or "").strip().lower() == ch.lower():
                     return d.entity
         except Exception as exc:
             self.error = f"channel {ch!r}: {exc}"
