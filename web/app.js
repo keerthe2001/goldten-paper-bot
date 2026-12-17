@@ -19,13 +19,16 @@ function select(id) {
   refreshStatus(); refreshTrades(); refreshCurve(); showSheet();
 }
 
+const MENTOR_MARK = { match: " · mentor ✓", mismatch: " · mentor ✗", "no message": " · mentor ?" };
+
 function statusOf(snap) {
   if (!snap) return "—";
+  const m = MENTOR_MARK[(snap.mentor || {}).status] || "";
   const p = snap.position;
-  if (p) return `${SIDE[p.side]} ${p.lots} lot${p.lots > 1 ? "s" : ""}`;
+  if (p) return `${SIDE[p.side]} ${p.lots} lot${p.lots > 1 ? "s" : ""}${m}`;
   const g = snap.gap_entry || {};
-  if (g["1"] === "wait" || g["-1"] === "wait") return "Gap: waiting";
-  return "Flat";
+  if (g["1"] === "wait" || g["-1"] === "wait") return "Gap: waiting" + m;
+  return (snap.entry_block ? "Paused" : "Flat") + m;
 }
 
 function drawSummary(s) {
@@ -105,6 +108,11 @@ async function refreshStatus() {
     }
     if (snap.gap_stop === "wait") flags.push("Opened beyond stop: waiting for 15-min candle");
     if (snap.roll_pending) flags.push("Rollover due today");
+    const mt = snap.mentor || {};
+    if (mt.status === "match") flags.push(`Mentor check ✓ (${mt.kind} message ${mt.message})`);
+    if (mt.status === "no message") flags.push("Mentor check: no message today");
+    if (mt.status === "mismatch") (mt.diffs || []).forEach((d) => flags.push(`Mentor ✗ ${d}`));
+    if (snap.entry_block) flags.push("New entries paused: levels differ from the mentor's");
     $("flags").replaceChildren(...flags.map((t) => Object.assign(document.createElement("span"), { className: "flag", textContent: t })));
 
     const p = snap.position;

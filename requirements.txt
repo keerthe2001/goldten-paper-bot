@@ -10,3 +10,4 @@ gspread>=6.0
 huggingface_hub>=0.24   # free cloud backup when running on Hugging Face
 tzdata                # timezone data (needed on Windows)
 pytest>=8.0
+telethon>=1.36        # reads the mentor's levels channel (optional)

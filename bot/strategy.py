@@ -225,6 +225,7 @@ class Engine:
         self.require_candles = False             # live mode: 09:10 decision waits for the exchange's candles
         self.pre_checked: set = set()            # contracts whose 09:00-09:10 candles have been read
         self.minute_ext: dict = {}               # (contract, minute) -> [high, low] seen so far (stream + candles)
+        self.entry_block: str | None = None      # set when today's levels disagree with the mentor's: no new entries
 
     # ------------------------------------------------------------------ morning
     def prepare_day(self, day: dt.date, expiries: dict, bars: dict) -> list[Event]:
@@ -239,6 +240,7 @@ class Engine:
         self.open_time, self.placed = None, set()
         self.official15 = set()
         self.pre_ext, self.pre_checked, self.minute_ext = {}, set(), {}
+        self.entry_block = None
         self.active = pick_contract(day, expiries, self.roll_days, self.holidays)
         self.levels = {c: lv for c in bars if (lv := compute_levels(c, bars[c], self.normal["B"]))}
         if not self.active or self.active not in self.levels:
@@ -498,6 +500,8 @@ class Engine:
         return ev
 
     def _try_entry(self, iso, price, gap_orders_time):
+        if self.entry_block:          # levels disagree with the mentor: manage open trades only
+            return []
         lv = self.levels[self.active]
         for side in (1, -1):
             if self.entries_today[side] or (self.pos and self.pos.side == side):
@@ -577,6 +581,7 @@ class Engine:
             gap_target_pct=self.gap["T"],
             gap_entry={str(k): v for k, v in self.gap_entry.items()},
             gap_stop=self.gap_stop,
+            entry_block=self.entry_block,
             roll_pending=self.roll_pending,
             session=self.open_time.strftime("%H:%M") if self.open_time else None,
             orders_placed=self.active in self.placed if self.active else False,
@@ -602,7 +607,8 @@ class Engine:
                                   last_price=self.last_price,
                                   open_time=self.open_time.isoformat() if self.open_time else None,
                                   placed=sorted(self.placed), official15=sorted(self.official15),
-                                  pre_ext=self.pre_ext, pre_checked=sorted(self.pre_checked)))
+                                  pre_ext=self.pre_ext, pre_checked=sorted(self.pre_checked),
+                                  entry_block=self.entry_block))
 
     def restore_intraday(self, d: dict | None) -> str | None:
         """After prepare_day(): if the saved state is from today, put back today's open, 09:15 candle,
@@ -621,6 +627,7 @@ class Engine:
         self.official15 = set(d.get("official15", []))
         self.pre_ext = d.get("pre_ext", {})
         self.pre_checked = set(d.get("pre_checked", []))
+        self.entry_block = d.get("entry_block")
         h = self.first15.get(self.active) if self.active else None
         if h:     # rules may have changed since this was saved (e.g. gap buffer): recompute from the candle
             for side, v in self.gap_entry.items():

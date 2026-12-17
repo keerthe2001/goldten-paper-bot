@@ -25,6 +25,7 @@ from .notify import Sheets, Telegram
 from .store import Store
 from .products import PRODUCTS, key
 from . import backup
+from .mentor import MentorFeed, compare as mentor_compare
 from .ticklog import TickLog
 from .strategy import Bar, Engine, Wallet, pick_contract
 
@@ -80,6 +81,7 @@ class Strat:
                              rows=st.get(self.k("sheet_rows"), {}))
         self.contracts: dict = {}
         self.needed: set = set()
+        self.mentor: dict = {}            # today's check against the mentor's levels (shown on the dashboard)
         self.last_equity = 0.0
         self._last15_try = 0.0
 
@@ -111,6 +113,8 @@ class Bot:
         self.last_beat = 0.0
         self.tick_count = 0
         self.last_backup = time.time()
+        self.mentor_feed = MentorFeed()
+        self.last_mentor_check = 0.0
 
     # ------------------------------------------------------------------ events
     def handle(self, st: Strat, events):
@@ -245,6 +249,46 @@ class Bot:
                      st.id, sym, day, hh4, ll4, max(x.high for x in b2), min(x.low for x in b2),
                      hh4 * (1 + st.p.normal["B"]), ll4 * (1 - st.p.normal["B"]))
         return bars
+
+    def check_mentor(self, now: dt.datetime):
+        """Every 30 s: compare each product's levels with the mentor's latest message of today.
+        Any difference -> Telegram alert, shown on the dashboard, and (MENTOR_BLOCK=1, the default)
+        no NEW entries for that product today until the numbers agree again. Open trades are still managed."""
+        if not self.mentor_feed.enabled or time.time() - self.last_mentor_check < 30:
+            return
+        self.last_mentor_check = time.time()
+        msgs = self.mentor_feed.latest(now.date())
+        block = env("MENTOR_BLOCK", "1") == "1"
+        for st in self.strats.values():
+            e = st.engine
+            mine = msgs.get(st.id)
+            if not mine or e.day != now.date() or not e.levels:
+                if not mine and now.time() >= dt.time(9, 5) and st.mentor.get("status") != "no message":
+                    st.mentor = {"status": "no message", "time": now.strftime("%H:%M")}
+                    log.warning("[%s] Mentor check: no levels message from the mentor today", st.id)
+                continue
+            last = mine[-1]                       # the newest message (e.g. NEW LEVELS after a gap)
+            diffs = mentor_compare(last, e.snapshot(), st.p.normal, st.p.gap)
+            status = "match" if not diffs else "mismatch"
+            prev = st.mentor
+            st.mentor = {"status": status, "time": now.strftime("%H:%M"), "message": last.get("posted"),
+                         "kind": last["kind"], "diffs": diffs}
+            if (prev.get("status"), prev.get("diffs"), prev.get("message")) == (status, diffs, last.get("posted")):
+                continue                          # nothing new: no repeated alerts
+            if diffs:
+                log.warning("[%s] Mentor check MISMATCH (%s message %s): %s", st.id, last["kind"],
+                            last.get("posted"), " | ".join(diffs))
+                self.tg.send(f"⚠️ {st.p.label}: levels differ from the mentor's ({last.get('posted')})\n- "
+                             + "\n- ".join(diffs) + ("\nNew entries paused for today." if block else ""))
+                if block and not e.entry_block:
+                    e.entry_block = "Levels differ from the mentor's: " + "; ".join(diffs)
+            else:
+                log.info("[%s] Mentor check OK: all levels match the mentor's %s message (%s)", st.id,
+                         last["kind"], last.get("posted"))
+                if e.entry_block:
+                    e.entry_block = None
+                    self.tg.send(f"✅ {st.p.label}: levels now match the mentor's. Entries resumed.")
+            self.store.set(st.k("engine_state"), e.save_state())
 
     def run_backup(self, day):
         """Copy the data to Hugging Face in the background (never slows the trading loop)."""
@@ -394,6 +438,7 @@ class Bot:
         })
         for st in self.strats.values():
             snap = st.engine.snapshot()
+            snap["mentor"] = st.mentor
             self.store.set(st.k("snapshot"), snap)
             if st.sheets.rows != self.store.get(st.k("sheet_rows"), {}):     # remember which row is which trade
                 self.store.set(st.k("sheet_rows"), dict(st.sheets.rows))
@@ -505,6 +550,7 @@ class Bot:
         for st in self.strats.values():
             self.fetch_official15(st, self.feed.now())
             self.check_candles(st, self.feed.now())
+        self.check_mentor(self.feed.now())
         self.beat()
 
 
