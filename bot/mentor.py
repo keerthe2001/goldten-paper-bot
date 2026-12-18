@@ -132,6 +132,14 @@ def compare(msg: dict, snap: dict, normal: dict, gap: dict, tol: float = 2.0) ->
     g = snap.get("gap_entry") or {}
     if not lv:
         return ["bot has no levels yet"]
+    active = (snap.get("active") or "").upper()
+    for key in ("buy", "sell"):         # same contract month? mentor writes e.g. "DEC 31", symbol has "31DEC26"
+        c = (msg.get(key) or {}).get("contract")
+        if c and active:
+            mon, day = c.split()[0], c.split()[-1].zfill(2)
+            if f"{day}{mon}" not in active:
+                diffs.append(f"contract: mentor {c}, bot {active}")
+            break
     for side, key in ((1, "buy"), (-1, "sell")):
         m = msg.get(key)
         if not m or m.get("entry") is None:

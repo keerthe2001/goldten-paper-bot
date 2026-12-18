@@ -121,3 +121,12 @@ def test_gap_level_compared_with_bots_gap_entry():
     assert not any("entry" in d for d in diffs)          # 128,353 matches
     # the mentor's gap target is 1.5% (130,278); the bot's gap rule uses 1.25%: reported, not hidden
     assert any(d.startswith("BUY target: mentor 130278") for d in diffs)
+
+
+def test_contract_month_difference_is_reported():
+    p = PRODUCTS["GOLDM"]
+    s = snap(127641, 122445, 127488, 122592, 127448, 123700, p.normal["T"])
+    s["active"] = "GOLDM05FEB27FUT"
+    assert compare(parse(GOLDM_0212), s, p.normal, p.gap) == ["contract: mentor JAN 05, bot GOLDM05FEB27FUT"]
+    s["active"] = "GOLDM05JAN27FUT"
+    assert compare(parse(GOLDM_0212), s, p.normal, p.gap) == []

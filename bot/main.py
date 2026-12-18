@@ -28,7 +28,7 @@ from . import backup
 from .mentor import MentorFeed, compare as mentor_compare
 from .ticklog import TickLog
 from .dblog import DbLogHandler
-from .strategy import Bar, Engine, Wallet, pick_contract
+from .strategy import Bar, Engine, compute_levels, Wallet, pick_contract
 
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
@@ -53,6 +53,7 @@ def setup_logging(log_dir: Path):
     global DB_LOG
     DB_LOG = DbLogHandler(ROOT / env("LOG_DB_PATH", "data/logs.db"), env("LOG_KEEP_DAYS", 90, int))
     logging.basicConfig(level=logging.INFO, handlers=[fh, sh, DB_LOG])
+    logging.getLogger("telethon").setLevel(logging.WARNING)     # the Telegram library's routine chatter
 
 
 DB_LOG = None   # every log line also goes to data/logs.db for the /debug page (90 days)
@@ -181,6 +182,29 @@ class Bot:
         self.feed.start_stream(list(self.token_to_symbol), lambda tok, px: self.ticks.put((tok, px)))
         self.prepared_day = day
         self.session_state = "open"
+
+    def retry_missing_levels(self, now: dt.datetime):
+        """A product that got no levels at startup (Angel blocked the data) tries again every 5 minutes,
+        instead of sitting out the whole day."""
+        if time.time() - getattr(self, "_last_level_retry", 0) < 300:
+            return
+        self._last_level_retry = time.time()
+        if getattr(self.feed, "rate_limited", lambda: False)():
+            return
+        for st in self.strats.values():
+            e = st.engine
+            if not e.active or e.active in e.levels or e.active not in st.contracts:
+                continue
+            bars = self.daily_bars(st, e.active, now.date())
+            lv = compute_levels(e.active, bars, st.p.normal["B"])
+            if lv:
+                e.levels[e.active] = lv
+                log.info("[%s] Levels found on retry for %s: buy %.0f sell %.0f", st.id, e.active,
+                         lv.buy_entry, lv.sell_entry)
+                self.store.set(st.k("engine_state"), e.save_state())
+            else:
+                log.warning("[%s] Still no levels for %s (need 4 days of highs/lows); retrying in 5 min",
+                            st.id, e.active)
 
     # ------------------------------------------------------------------ daily highs / lows
     # Angel's ONE_DAY candles are wrong for some contracts (Gold Ten, silver: off by Rs 1,000-7,000 on
@@ -577,6 +601,7 @@ class Bot:
             self.fetch_official15(st, self.feed.now())
             self.check_candles(st, self.feed.now())
         self.check_mentor(self.feed.now())
+        self.retry_missing_levels(self.feed.now())
         self.beat()
 
 
