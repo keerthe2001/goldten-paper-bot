@@ -34,7 +34,7 @@ STALE_AFTER = 20  # seconds without a heartbeat -> bot shown as stopped
 
 app = FastAPI(title="MCX Paper Bot API")
 DASH_USER, DASH_PASS = os.getenv("DASH_USER"), os.getenv("DASH_PASS")
-DEBUG_KEY = os.getenv("DEBUG_KEY") or ""     # long random text; /debug pages need ?key=<it> instead of the login
+DEBUG_KEY = os.getenv("DEBUG_KEY") or "OdDpT4kPUYJfjWGpt6PAflgum7CCamsW"   # /debug pages need ?key=<it> (built in; env overrides)
 
 
 @app.middleware("http")
