@@ -137,6 +137,10 @@ class AngelFeed:
     def _throttle(self):
         import collections
         calls = self.__dict__.setdefault("_calls", collections.deque())
+        cool = self.__dict__.get("_cooldown_until", 0) - time.time()
+        if cool > 0:                      # Angel refused us recently: every request waits it out
+            log.info("Waiting %.0f s for Angel's rate limit to reset", cool)
+            time.sleep(cool)
         while True:
             now = time.time()
             while calls and now - calls[0] > 60:
@@ -166,7 +170,7 @@ class AngelFeed:
             except Exception as exc:
                 if "access rate" in str(exc).lower():
                     self._cooldown_until = time.time() + self.COOLDOWN
-                    log.warning("Angel rate limit hit: pausing candle checks for %d s", self.COOLDOWN)
+                    log.warning("Angel rate limit hit: all candle requests pause for %d s", self.COOLDOWN)
                 raise
             if not res or not res.get("status"):
                 raise RuntimeError(res.get("message") if res else "empty response")
