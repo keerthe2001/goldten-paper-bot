@@ -129,18 +129,51 @@ class AngelFeed:
         return out
 
     # ---- history ----
-    def _candles(self, token, interval, start: dt.datetime, end: dt.datetime):
+    # Angel's candle API allows about 3 calls/second and 180/minute for the whole account.
+    # Stay well inside that: at least 0.4 s apart and at most CANDLE_PER_MIN in any 60 s.
+    CANDLE_PER_MIN = 90
+    COOLDOWN = 60                     # after "exceeding access rate": no routine checks for 60 s
+
+    def _throttle(self):
+        import collections
+        calls = self.__dict__.setdefault("_calls", collections.deque())
+        while True:
+            now = time.time()
+            while calls and now - calls[0] > 60:
+                calls.popleft()
+            wait = 0.0
+            if calls and now - calls[-1] < 0.4:
+                wait = 0.4 - (now - calls[-1])
+            if len(calls) >= self.CANDLE_PER_MIN:
+                wait = max(wait, 60 - (now - calls[0]) + 0.1)
+            if wait <= 0:
+                calls.append(now)
+                return
+            time.sleep(min(wait, 5))
+
+    def rate_limited(self) -> bool:
+        """True while cooling down after Angel refused a request for being too frequent."""
+        return time.time() < self.__dict__.get("_cooldown_until", 0)
+
+    def _candles(self, token, interval, start: dt.datetime, end: dt.datetime, tries=5):
         params = {"exchange": "MCX", "symboltoken": token, "interval": interval,
                   "fromdate": start.strftime("%Y-%m-%d %H:%M"), "todate": end.strftime("%Y-%m-%d %H:%M")}
 
         def _do():
-            res = self.api.getCandleData(params)
+            self._throttle()
+            try:
+                res = self.api.getCandleData(params)
+            except Exception as exc:
+                if "access rate" in str(exc).lower():
+                    self._cooldown_until = time.time() + self.COOLDOWN
+                    log.warning("Angel rate limit hit: pausing candle checks for %d s", self.COOLDOWN)
+                raise
             if not res or not res.get("status"):
                 raise RuntimeError(res.get("message") if res else "empty response")
             return res.get("data") or []
-        rows = _retry(_do, f"Candles {interval} {token}")
-        time.sleep(0.5)  # stay well under the 3 requests/second candle limit
-        return rows
+        if tries <= 1:
+            return _do()                  # routine checks: one try, the next pass tries again
+        return _retry(_do, f"Candles {interval} {token}", tries=tries)
 
     def daily_bars(self, token, before: dt.date, days=20) -> list[Bar]:
         start = dt.datetime.combine(before - dt.timedelta(days=days), dt.time(9, 0))
@@ -187,7 +220,7 @@ class AngelFeed:
         """Official 1- or 5-minute candles {start_time: (high, low)} in [start, end), straight from the exchange data."""
         iv = {1: "ONE_MINUTE", 5: "FIVE_MINUTE"}[minutes]
         out = {}
-        for ts, o, h, l, c, *_ in self._candles(token, iv, start, end):
+        for ts, o, h, l, c, *_ in self._candles(token, iv, start, end, tries=1):
             t = dt.datetime.fromisoformat(ts).replace(tzinfo=None)
             if start <= t < end:
                 out[t] = (float(h), float(l))

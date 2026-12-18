@@ -346,7 +346,9 @@ class Bot:
         place = O + e.PLACE_AFTER
         if now < O + dt.timedelta(minutes=1, seconds=3):
             return
-        if time.time() - getattr(st, "_last_candle_try", 0) < 8:
+        if getattr(self.feed, "rate_limited", lambda: False)():
+            return                            # Angel asked us to slow down: skip this pass
+        if time.time() - getattr(st, "_last_candle_try", 0) < 20:
             return
         st._last_candle_try = time.time()
         for sym in list(st.needed):
