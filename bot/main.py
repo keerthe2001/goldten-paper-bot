@@ -220,7 +220,7 @@ class Bot:
         tok = st.contracts[sym]["token"]
         angel = {b.date: b for b in self.feed.daily_bars(tok, day)}
         saved = self.saved_bars(sym)
-        days = sorted(angel)[-6:]
+        days = sorted(angel)[-4:]                 # only the 4 days the levels use
         out = []
         for dd in days:
             s = saved.get(dd.isoformat())
@@ -228,12 +228,15 @@ class Bot:
                 out.append((Bar(dd, *s[:4]), s[4]))
                 continue
             hb = None
+            self.beat(force=True)                 # keep the dashboard's heartbeat alive while preparing
             try:
                 hb = self.feed.hourly_bar(tok, dd)
             except Exception as exc:
                 log.warning("[%s] Hourly candles %s %s failed (%s)", st.id, sym, dd, exc)
             if hb:
                 out.append((Bar(dd, *hb), "hourly"))
+                saved[dd.isoformat()] = [*hb, "hourly"]          # remember it: a restart won't fetch it again
+                self.store.set(f"bars:{sym}", dict(sorted(saved.items())[-40:]))
             else:
                 out.append((angel[dd], "ANGEL DAILY (unverified)"))
                 log.warning("[%s] %s %s: no saved or hourly data, using Angel's daily candle", st.id, sym, dd)

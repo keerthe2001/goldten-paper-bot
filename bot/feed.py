@@ -131,7 +131,7 @@ class AngelFeed:
     # ---- history ----
     # Angel's candle API allows about 3 calls/second and 180/minute for the whole account.
     # Stay well inside that: at least 0.4 s apart and at most CANDLE_PER_MIN in any 60 s.
-    CANDLE_PER_MIN = 90
+    CANDLE_PER_MIN = 40
     COOLDOWN = 60                     # after "exceeding access rate": no routine checks for 60 s
 
     def _throttle(self):
