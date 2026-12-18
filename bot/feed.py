@@ -138,9 +138,8 @@ class AngelFeed:
         import collections
         calls = self.__dict__.setdefault("_calls", collections.deque())
         cool = self.__dict__.get("_cooldown_until", 0) - time.time()
-        if cool > 0:                      # Angel refused us recently: every request waits it out
-            log.info("Waiting %.0f s for Angel's rate limit to reset", cool)
-            time.sleep(cool)
+        if cool > 0:                      # Angel refused us recently: don't ask (or wait) until it resets
+            raise RuntimeError(f"rate-limit pause, {cool:.0f} s left")
         while True:
             now = time.time()
             while calls and now - calls[0] > 60:
@@ -169,14 +168,19 @@ class AngelFeed:
                 res = self.api.getCandleData(params)
             except Exception as exc:
                 if "access rate" in str(exc).lower():
-                    self._cooldown_until = time.time() + self.COOLDOWN
-                    log.warning("Angel rate limit hit: all candle requests pause for %d s", self.COOLDOWN)
+                    # each refusal in a row doubles the pause: 1, 2, 4, 8, then 15 min at most
+                    n = self.__dict__.get("_refusals", 0) + 1
+                    self._refusals = n
+                    pause = min(self.COOLDOWN * 2 ** (n - 1), 900)
+                    self._cooldown_until = time.time() + pause
+                    log.warning("Angel rate limit hit (%d in a row): candle requests pause for %d s", n, pause)
                 raise
+            self._refusals = 0
             if not res or not res.get("status"):
                 raise RuntimeError(res.get("message") if res else "empty response")
             return res.get("data") or []
-        if tries <= 1:
-            return _do()                  # routine checks: one try, the next pass tries again
+        if tries <= 1 or self.rate_limited():
+            return _do()                  # one try; the caller carries on without it
         return _retry(_do, f"Candles {interval} {token}", tries=tries)
 
     def daily_bars(self, token, before: dt.date, days=20) -> list[Bar]:

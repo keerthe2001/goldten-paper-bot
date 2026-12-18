@@ -69,6 +69,8 @@ async function refreshStatus() {
     if (!s.alive) { pill.textContent = "Bot stopped"; pill.className = "pill bad"; }
     else if (hb.session === "login_failed") { pill.textContent = "Login failed: check .env"; pill.className = "pill bad"; }
     else if (hb.session === "open") { pill.textContent = "Monitoring"; pill.className = "pill ok"; }
+    else if (hb.session === "preparing") { pill.textContent = "Starting up…"; pill.className = "pill idle"; }
+    else if (hb.session === "error") { pill.textContent = "Error: see log"; pill.className = "pill bad"; }
     else { pill.textContent = hb.session === "holiday" ? "Market holiday" : "Market closed"; pill.className = "pill idle"; }
     $("beat").textContent = s.heartbeat_age_s == null ? (s.reason || "") :
       `heartbeat ${s.heartbeat_age_s}s ago · ${hb.mode || ""}`;

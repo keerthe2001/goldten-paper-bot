@@ -224,9 +224,13 @@ class Bot:
         """Bars before `day` for the 4-day / 2-day levels. Order of trust: the bot's own saved record,
         then that day's hourly candles, then (last resort, logged as a warning) Angel's daily candle."""
         tok = st.contracts[sym]["token"]
-        angel = {b.date: b for b in self.feed.daily_bars(tok, day)}
         saved = self.saved_bars(sym)
-        days = sorted(angel)[-4:]                 # only the 4 days the levels use
+        try:
+            angel = {b.date: b for b in self.feed.daily_bars(tok, day)}
+        except Exception as exc:                  # Angel blocked: work from the bot's own saved days
+            log.warning("[%s] %s: Angel daily candles unavailable (%s); using saved days only", st.id, sym, exc)
+            angel = {}
+        days = sorted(set(angel) | {dt.date.fromisoformat(d) for d in saved if dt.date.fromisoformat(d) < day})[-4:]
         out = []
         for dd in days:
             s = saved.get(dd.isoformat())
@@ -236,6 +240,8 @@ class Bot:
             hb = None
             self.beat(force=True)                 # keep the dashboard's heartbeat alive while preparing
             try:
+                if getattr(self.feed, "rate_limited", lambda: False)():
+                    raise RuntimeError("Angel rate limit: skipped, the mentor check will flag wrong levels")
                 hb = self.feed.hourly_bar(tok, dd)
             except Exception as exc:
                 log.warning("[%s] Hourly candles %s %s failed (%s)", st.id, sym, dd, exc)
@@ -243,7 +249,7 @@ class Bot:
                 out.append((Bar(dd, *hb), "hourly"))
                 saved[dd.isoformat()] = [*hb, "hourly"]          # remember it: a restart won't fetch it again
                 self.store.set(f"bars:{sym}", dict(sorted(saved.items())[-40:]))
-            else:
+            elif dd in angel:
                 out.append((angel[dd], "ANGEL DAILY (unverified)"))
                 log.warning("[%s] %s %s: no saved or hourly data, using Angel's daily candle", st.id, sym, dd)
         for b, src in out[-4:]:
@@ -415,6 +421,8 @@ class Bot:
         merged = []
         for sym, tok in st.tokens().items():
             try:
+                if getattr(self.feed, "rate_limited", lambda: False)():
+                    raise RuntimeError("Angel rate limit: replay skipped, live prices take over")
                 merged += [(t, sym, px) for t, px in candles_to_ticks(self.feed.minute_candles(tok, start, end))]
             except Exception as exc:
                 log.warning("[%s] Replay: no 1-minute candles for %s (%s)", st.id, sym, exc)
