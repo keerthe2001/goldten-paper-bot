@@ -43,6 +43,11 @@ PRODUCTS = {p.id: p for p in [
 ]}
 
 
+# The products the bot trades. Kept small on purpose: every product adds Angel candle requests,
+# and Angel blocks the account when there are too many. Add ids here to trade more.
+ACTIVE = ["GOLDTEN", "SILVERMIC"]
+
+
 def key(pid: str, base: str) -> str:
     """Database key for one product. Gold Ten keeps the original names so its history carries on."""
     return base if pid == "GOLDTEN" else f"{base}:{pid}"

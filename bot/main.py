@@ -23,7 +23,7 @@ from dotenv import load_dotenv
 from .feed import AngelFeed, AuthError, SimFeed
 from .notify import Sheets, Telegram
 from .store import Store
-from .products import PRODUCTS, key
+from .products import ACTIVE, PRODUCTS, key
 from . import backup
 from .mentor import MentorFeed, compare as mentor_compare
 from .ticklog import TickLog
@@ -108,7 +108,7 @@ class Bot:
             self.feed = AngelFeed(env("ANGEL_API_KEY"), env("ANGEL_CLIENT_CODE"), env("ANGEL_PIN"),
                                   env("ANGEL_TOTP_SECRET"))
             self.mode = "live"
-        ids = [x.strip().upper() for x in (env("STRATEGIES", ",".join(PRODUCTS)) or "").split(",") if x.strip()]
+        ids = ACTIVE          # set in bot/products.py (the STRATEGIES setting is no longer used)
         self.strats = {i: Strat(self, PRODUCTS[i]) for i in ids if i in PRODUCTS}
         self.ticks: queue.Queue = queue.Queue()
         self.ticklog = TickLog(ROOT / env("TICK_DB_PATH", "data/ticks.db"))
