@@ -51,12 +51,12 @@ def setup_logging(log_dir: Path):
     sh = logging.StreamHandler(sys.stdout)
     sh.setFormatter(fmt)
     global DB_LOG
-    DB_LOG = DbLogHandler(ROOT / env("LOG_DB_PATH", "data/logs.db"), env("LOG_KEEP_DAYS", 90, int))
+    DB_LOG = DbLogHandler(lambda: Store(ROOT / env("DB_PATH", "data/goldten.db")), env("LOG_KEEP_DAYS", 90, int))
     logging.basicConfig(level=logging.INFO, handlers=[fh, sh, DB_LOG])
     logging.getLogger("telethon").setLevel(logging.WARNING)     # the Telegram library's routine chatter
 
 
-DB_LOG = None   # every log line also goes to data/logs.db for the /debug page (90 days)
+DB_LOG = None   # every log line also goes to the database (table logs) for the /debug page (90 days)
 
 
 def session_close(day: dt.date) -> dt.time:
@@ -98,7 +98,18 @@ class Strat:
 
 class Bot:
     def __init__(self, sim: bool, speed: float):
+        self.keep_awake()                         # first: the host must not sleep while we wait for anything
         self.store = Store(ROOT / env("DB_PATH", "data/goldten.db"))
+        self.tg = Telegram(env("TELEGRAM_TOKEN"), env("TELEGRAM_CHAT_ID"))
+        waited = 0
+        while not (self.store.db.ping() and self.store.ensure_schema()):
+            # never trade without the memory (positions, levels, wallet): wait for the database
+            if waited % 900 == 0:
+                log.error("Cannot reach the database (%s); waiting before starting", self.store.kind)
+                self.tg.send("🚨 Paper bot cannot reach its database at startup; waiting (checks every 30 s).")
+            time.sleep(30)
+            waited += 30
+        log.info("Database OK (%s)", self.store.kind)
         self.tg = Telegram(env("TELEGRAM_TOKEN"), env("TELEGRAM_CHAT_ID"))
         self.holidays = frozenset(dt.date.fromisoformat(d.strip())
                                   for d in (env("MCX_HOLIDAYS", "") or "").split(",") if d.strip())
@@ -112,7 +123,7 @@ class Bot:
         ids = ACTIVE          # set in bot/products.py (the STRATEGIES setting is no longer used)
         self.strats = {i: Strat(self, PRODUCTS[i]) for i in ids if i in PRODUCTS}
         self.ticks: queue.Queue = queue.Queue()
-        self.ticklog = TickLog(ROOT / env("TICK_DB_PATH", "data/ticks.db"))
+        self.ticklog = TickLog(self.store)
         self.prepared_day: dt.date | None = None
         self.session_state = "starting"
         self.token_to_symbol: dict[str, str] = {}
@@ -121,6 +132,11 @@ class Bot:
         self.tick_count = 0
         self.last_backup = time.time()
         self.mentor_feed = MentorFeed()
+        self.last_price_time = time.time()
+        self.last_good: dict = {}         # symbol -> (price, time) last accepted price
+        self.suspect: dict = {}           # symbol -> price that jumped too far, waiting for confirmation
+        self.rejected = 0
+        self.alerted: dict = {}           # alert key -> time last sent (no repeats)
         self.last_mentor_check = 0.0
 
     # ------------------------------------------------------------------ events
@@ -175,13 +191,119 @@ class Bot:
                     else dt.datetime.combine(day, dt.time(9, 0))
                 self.replay(st, start, now)
         try:
-            self.ticklog.prune(env("TICK_DAYS", 30, int), day)
+            self.store.prune(env("LOG_KEEP_DAYS", 90, int), env("PRICE_DAYS", 365, int), day)
         except Exception as exc:
             log.warning("Tick log cleanup failed: %s", exc)
         self.feed.stop_stream()
         self.feed.start_stream(list(self.token_to_symbol), lambda tok, px: self.ticks.put((tok, px)))
         self.prepared_day = day
         self.session_state = "open"
+
+    # ------------------------------------------------------------------ safety checks
+    MAX_JUMP = 0.02                       # a price more than 2% away from the last one, within 5 s, is suspicious
+
+    def accept_price(self, sym: str, px: float) -> bool:
+        """Reject a single bad print (a jump of over 2% in a few seconds). A real move is accepted as soon
+        as a second price confirms it (within 0.5% of the suspicious one)."""
+        now = time.time()
+        last = self.last_good.get(sym)
+        if last and now - last[1] < 5 and abs(px / last[0] - 1) > self.MAX_JUMP:
+            s = self.suspect.get(sym)
+            if s is None or abs(px / s - 1) > 0.005:
+                self.suspect[sym] = px
+                self.rejected += 1
+                log.warning("Price check: %s %.0f is %.1f%% away from %.0f a few seconds ago; ignored until "
+                            "confirmed", sym, px, (px / last[0] - 1) * 100, last[0])
+                return False
+            log.warning("Price check: %s move to %.0f confirmed by a second price; accepted", sym, px)
+        self.suspect.pop(sym, None)
+        self.last_good[sym] = (px, now)
+        self.last_price_time = now
+        return True
+
+    def alert(self, key: str, text: str, every: float = 1800, level=logging.ERROR):
+        """Log + Telegram, at most once per `every` seconds for the same problem."""
+        log.log(level, text)
+        if time.time() - self.alerted.get(key, 0) >= every:
+            self.alerted[key] = time.time()
+            self.tg.send(("🚨 " if level >= logging.ERROR else "ℹ️ ") + text)
+
+    def watchdog(self, now: dt.datetime):
+        """Every 15 s: anything that would make the bot trade wrongly or not at all -> alert."""
+        if time.time() - getattr(self, "_last_watch", 0) < 15:
+            return
+        self._last_watch = time.time()
+        if not self.store.healthy:
+            self.alert("db", f"Database writes failing: {self.store.last_error}. Trading continues; "
+                             "writes are kept in memory and retried.")
+        if self.session_state != "open":
+            return
+        if time.time() - self.last_price_time > 60:
+            self.alert("prices", f"No prices for {time.time() - self.last_price_time:.0f} s during market hours "
+                                 "(stream and backup polling both silent).", every=600)
+        n = getattr(self.feed, "__dict__", {}).get("_refusals", 0)
+        if n >= 4:
+            self.alert("ratelimit", f"Angel has refused candle requests {n} times in a row; spike checks are paused "
+                                    "(live prices still trade).", every=3600, level=logging.WARNING)
+        for st in self.strats.values():
+            e = st.engine
+            if e.open_time and e.day == now.date() and e.active and e.active not in e.levels and \
+                    now > dt.datetime.combine(now.date(), e.open_time) + dt.timedelta(minutes=30):
+                self.alert(f"levels-{st.id}", f"{st.p.label}: no levels yet for {e.active}, so it is not trading.",
+                           every=3600)
+        # daily messages: all-OK at 09:20, report after the close
+        today = now.date().isoformat()
+        if now.time() >= dt.time(9, 20) and self.alerted.get("ok-day") != today:
+            self.alerted["ok-day"] = today
+            lines = []
+            for st in self.strats.values():
+                lv = st.engine.levels.get(st.engine.active) if st.engine.active else None
+                lines.append(f"{st.p.label}: " + (f"buy {lv.buy_entry:.0f} / sell {lv.sell_entry:.0f}" if lv
+                                                  else "NO LEVELS") + f" · mentor {st.mentor.get('status', '?')}")
+            ok = self.store.healthy and time.time() - self.last_price_time < 60
+            self.tg.send(("✅ Bot running" if ok else "⚠️ Bot running with problems") +
+                         f" ({self.store.kind} database, {self.tick_count} prices so far)\n" + "\n".join(lines))
+
+    def day_report(self, day: dt.date):
+        lines = [f"📊 Day report {day:%d %b}"]
+        for st in self.strats.values():
+            evs = [e for e in self.store.events(200, ["ENTRY", "TARGET", "STOP", "ROLL_OUT", "ROLL_IN"], st.id)
+                   if str(e.get("ts", "")).startswith(day.isoformat())]
+            pnl = sum(e.get("pnl") or 0 for e in evs)
+            w = st.engine.snapshot()["wallet"]
+            pos = st.engine.pos
+            lines.append(f"{st.p.label}: {len(evs)} trade events, P/L ₹{pnl:,.0f}, equity ₹{w['equity']:,.0f}, "
+                         + (f"holding {'BUY' if pos.side == 1 else 'SELL'} {pos.lots} @ {pos.entry:.0f}" if pos else "flat"))
+        warn = self.store.logs(since=f"{day.isoformat()} 00:00", level="WARNING", limit=5000) \
+            if self.store.healthy else []
+        lines.append(f"Warnings/errors today: {len(warn)} · prices ignored by the price check: {self.rejected}")
+        self.tg.send("\n".join(lines))
+
+    NEAR = 0.003                          # 0.3%
+
+    def near_level(self, st: Strat, sym: str) -> bool:
+        """True if, in the last few minutes, the price came within 0.3% of any level that can act now:
+        today's entries (normal or gap), and the open trade's target and stop-loss."""
+        e = st.engine
+        levels = []
+        lv = e.levels.get(sym)
+        if lv and sym == e.active:
+            levels += [lv.buy_entry, lv.sell_entry]
+            levels += [v for v in (e.gap_entry or {}).values() if isinstance(v, (int, float))]
+        if e.pos and e.pos.contract == sym:
+            levels += [x for x in (e.pos.target, e.pos.sl) if x]
+        if not levels:
+            return False
+        lo = hi = None
+        for k, (h, l) in e.minute_ext.items():               # extremes of the last 6 minutes
+            if k[0] == sym and k[1] >= (self.feed.now() - dt.timedelta(minutes=6)).strftime("%H:%M"):
+                hi, lo = (h if hi is None else max(hi, h)), (l if lo is None else min(lo, l))
+        if hi is None:
+            px = e.last_price.get(sym)
+            if px is None:
+                return True                                    # no price yet: check to be safe
+            hi = lo = px
+        return any(lo * (1 - self.NEAR) <= x <= hi * (1 + self.NEAR) for x in levels)
 
     def retry_missing_levels(self, now: dt.datetime):
         """A product that got no levels at startup (Angel blocked the data) tries again every 5 minutes,
@@ -419,8 +541,14 @@ class Bot:
                     log.warning("[%s] Order-time candles for %s not available (%s)", st.id, sym, exc)
                     if now >= place + dt.timedelta(minutes=1):
                         e.pre_checked.add(sym)        # placement no longer waits; stream prices are used
-            # 2) every closed 1-minute and 5-minute candle since the last one applied
+            # 2) every closed 1-minute and 5-minute candle since the last one applied -- but only when price
+            #    has been near a level: a spike that the stream missed can't reach a level 0.3% away.
+            near = self.near_level(st, sym)
             for mins in (1, 5):
+                if not near:
+                    end = now.replace(second=0, microsecond=0)
+                    st.candle_done[(sym, mins)] = end - dt.timedelta(minutes=mins + end.minute % mins)
+                    continue
                 end = now.replace(second=0, microsecond=0)
                 end -= dt.timedelta(minutes=end.minute % mins)
                 last = st.candle_done.get((sym, mins))
@@ -475,7 +603,8 @@ class Bot:
             log.warning("Tick log write failed: %s", exc)
         if DB_LOG:
             DB_LOG.flush()
-        if backup.enabled() and time.time() - self.last_backup > 600:     # cloud copy every 10 min
+        self.store.flush()                                               # retry any delayed writes
+        if backup.enabled() and time.time() - self.last_backup > 600:     # cloud copy every 10 min (no DATABASE_URL)
             self.last_backup = time.time()
             self.run_backup(day=None)
         stream_age = time.time() - getattr(self.feed, "last_stream_tick", 0)
@@ -484,6 +613,9 @@ class Bot:
             "session": self.session_state, "mode": self.mode,
             "feed": "stream" if stream_age < 15 else "polling",
             "stream_age_s": round(stream_age, 1), "ticks": self.tick_count,
+            "poll_age_s": round(time.time() - self.last_price_time, 1),
+            "db_ok": self.store.healthy, "db_error": self.store.last_error, "db": self.store.kind,
+            "rejected_prices": self.rejected,
             "strategies": [dict(id=st.id, label=st.p.label, mult=st.p.mult) for st in self.strats.values()],
         })
         for st in self.strats.values():
@@ -520,7 +652,6 @@ class Bot:
         log.info("Keep-awake: pinging %s/healthz every 5 minutes", url.rstrip("/"))
 
     def run(self):
-        self.keep_awake()
         log.info("Bot starting in %s mode: %s", self.mode, ", ".join(self.strats))
         self.tg.send(f"Paper bot started ({self.mode}): {', '.join(st.p.label for st in self.strats.values())}")
         while True:
@@ -558,10 +689,15 @@ class Bot:
                 self.feed.stop_stream()
                 for st in self.strats.values():
                     self.store.set(st.k("engine_state"), st.engine.save_state())
-                if trading_day and now.time() >= close:
-                    self.run_backup(day=day)            # end of day: database + prices + log
                     log.info("[%s] Session closed for %s. Equity %.0f", st.id, day,
                              st.engine.snapshot()["wallet"]["equity"])
+                self.ticklog.flush(include_open=True)
+                if trading_day and now.time() >= close:
+                    try:
+                        self.day_report(day)
+                    except Exception as exc:
+                        log.warning("Day report failed: %s", exc)
+                    self.run_backup(day=day)            # only without DATABASE_URL: file copies to Hugging Face
             self.session_state = "closed" if trading_day else "holiday"
             self.beat()
             time.sleep(1)
@@ -575,7 +711,7 @@ class Bot:
             for i in range(500):          # a batch, then fall through to the heartbeat
                 tok, px = self.ticks.get(timeout=0.5) if i == 0 else self.ticks.get_nowait()
                 sym = self.token_to_symbol.get(tok)
-                if sym and px > 0:
+                if sym and px > 0 and self.accept_price(sym, px):
                     got = True
                     self.tick_count += 1
                     self.ticklog.tick(self.feed.now(), sym, px, "stream")
@@ -593,6 +729,8 @@ class Bot:
                 except Exception as exc:
                     log.warning("[%s] LTP %s failed: %s", st.id, sym, exc)
                     continue
+                if not self.accept_price(sym, px):
+                    continue
                 self.tick_count += 1
                 self.ticklog.tick(self.feed.now(), sym, px, "poll")
                 self.handle(st, st.engine.on_tick(self.feed.now(), sym, px))
@@ -602,6 +740,7 @@ class Bot:
             self.check_candles(st, self.feed.now())
         self.check_mentor(self.feed.now())
         self.retry_missing_levels(self.feed.now())
+        self.watchdog(self.feed.now())
         self.beat()
 
 

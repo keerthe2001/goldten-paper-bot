@@ -33,7 +33,8 @@ def _cfg():
 
 
 def enabled() -> bool:
-    return _cfg()[0] is not None
+    # With a real database (DATABASE_URL) every write is already safe: no file copies needed.
+    return _cfg()[0] is not None and not os.getenv("DATABASE_URL")
 
 
 def _api():

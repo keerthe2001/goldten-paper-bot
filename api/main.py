@@ -66,7 +66,7 @@ def debug(since: str | None = None, until: str | None = None, level: str | None 
       /debug?key=...&since=2026-12-18 09:00&until=2026-12-18 09:30
       /debug?key=...&q=GOLDTEN               lines containing GOLDTEN
     """
-    from bot.dblog import read, redact
+    from bot.dblog import redact
     out = []
     s = store()
     if s:
@@ -80,22 +80,60 @@ def debug(since: str | None = None, until: str | None = None, level: str | None 
                        f"4D {lv.get('hh4')}/{lv.get('ll4')} 2D {lv.get('hh2')}/{lv.get('ll2')} gap {snap.get('gap_entry')} "
                        f"gapstop {snap.get('gap_stop')} block {snap.get('entry_block')} mentor {snap.get('mentor')} "
                        f"pos {json.dumps(p, default=str) if p else 'flat'} ltp {(snap.get('last_price') or {}).get(snap.get('active'))}")
-    out.append(f"== LOG ({level or 'all levels'}{', ' + q if q else ''}{', from ' + since if since else ''})")
-    for ts, lvl, src, msg in read(ROOT / (os.getenv("LOG_DB_PATH") or "data/logs.db"), since, until, level, q, limit):
-        out.append(f"{ts} {lvl:<7} {src} | {msg}")
+        out.append(f"== LOG ({level or 'all levels'}{', ' + q if q else ''}{', from ' + since if since else ''}"
+                   f"; database {s.kind})")
+        try:
+            for ts, lvl, src, msg in s.logs(since, until, level, q, limit):
+                out.append(f"{ts} {lvl:<7} {src} | {msg}")
+        except Exception as exc:
+            out.append(f"(logs unavailable: {exc.__class__.__name__}: {exc})")
+    else:
+        out.append("== DATABASE UNREACHABLE")
     return "\n".join(out)
 
 
 @app.get("/healthz")
 def healthz():
+    """For the outside watchdog (UptimeRobot) and the bot's own keep-awake ping.
+    200 "ok" when healthy; 503 with the reason when something needs attention."""
+    problems = []
+    s = store()
+    if not s:
+        problems.append("database unreachable")
+    else:
+        try:
+            beat, updated = s.get_with_time("heartbeat")
+        except Exception as exc:
+            beat, updated = None, None
+            problems.append(f"database read failed: {exc.__class__.__name__}")
+        age = None if updated is None else time.time() - updated
+        if age is None or age > 90:
+            problems.append(f"bot heartbeat stale ({'never' if age is None else f'{age:.0f} s'})")
+        elif beat:
+            if beat.get("db_ok") is False:
+                problems.append(f"bot cannot write to the database: {beat.get('db_error')}")
+            if beat.get("session") == "open" and (beat.get("stream_age_s") or 0) > 60 \
+                    and (beat.get("poll_age_s") or 0) > 60:
+                problems.append("no prices for over 60 s during market hours")
+            if beat.get("session") in ("login_failed", "error"):
+                problems.append(f"bot state: {beat.get('session')}")
+    if problems:
+        return PlainTextResponse("PROBLEM: " + "; ".join(problems), status_code=503)
     return PlainTextResponse("ok")
 
 
+_STORE = None
+
+
 def store() -> Store | None:
-    try:
-        return Store(DB, readonly=True)
-    except sqlite3.OperationalError:
-        return None
+    """One shared connection for the API (reconnects by itself)."""
+    global _STORE
+    if _STORE is None:
+        try:
+            _STORE = Store(DB, readonly=True)
+        except Exception:
+            return None
+    return _STORE
 
 
 @app.get("/api/status")
@@ -138,8 +176,8 @@ def events(limit: int = Query(200, le=2000), trades_only: bool = False, strategy
     kinds = ["ENTRY", "TARGET", "STOP", "ROLL_OUT", "ROLL_IN", "SKIP"] if trades_only else None
     try:
         return s.events(limit, kinds, strategy)
-    except sqlite3.OperationalError:          # database from before the multi-product update
-        return s.events(limit, kinds) if strategy in (None, "GOLDTEN") else []
+    except Exception:
+        return []
 
 
 @app.get("/api/equity")
@@ -147,7 +185,7 @@ def equity(strategy: str = "GOLDTEN"):
     s = store()
     try:
         return s.equity_curve(strategy=strategy) if s else []
-    except sqlite3.OperationalError:
+    except Exception:
         return []
 
 

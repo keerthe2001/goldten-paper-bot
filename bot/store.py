@@ -1,20 +1,35 @@
-"""SQLite storage shared by the bot (writer) and the API (reader)."""
+"""Everything the bot must remember, in one database (see bot/db.py).
+
+Tables
+  events              every trade event (entry, target, stop, rollover, gap, ...) per strategy
+  equity_by_strategy  equity curve points
+  kv                  current state: engine state, snapshots, saved daily highs/lows, sheet rows, heartbeat
+  logs                every log line (90 days)              -> bot/dblog.py
+  price_minutes       1-minute OHLC built from the live stream + exchange candles read (1 year)
+                                                             -> bot/ticklog.py
+
+Writes never stop the trading loop: if the database is unreachable the write is kept in memory,
+retried on the next write, and `healthy` turns False (the bot alerts and /healthz reports it).
+"""
 from __future__ import annotations
 
 import json
-import sqlite3
+import logging
+import threading
 import time
 from pathlib import Path
+
+from .db import DB, DBError
+
+log = logging.getLogger("store")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT, kind TEXT, contract TEXT, side INTEGER, lots INTEGER,
-    price REAL, pnl REAL, charges REAL, note TEXT
+    price REAL, pnl REAL, charges REAL, note TEXT, strategy TEXT
 );
-CREATE TABLE IF NOT EXISTS equity (
-    ts TEXT PRIMARY KEY, equity REAL, realized REAL, unrealized REAL, charges REAL
-);
+CREATE INDEX IF NOT EXISTS events_strategy ON events (strategy, id);
 CREATE TABLE IF NOT EXISTS equity_by_strategy (
     strategy TEXT, ts TEXT, equity REAL, realized REAL, unrealized REAL, charges REAL,
     PRIMARY KEY (strategy, ts)
@@ -22,61 +37,116 @@ CREATE TABLE IF NOT EXISTS equity_by_strategy (
 CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY, value TEXT, updated REAL
 );
+CREATE TABLE IF NOT EXISTS logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, level TEXT, source TEXT, message TEXT
+);
+CREATE INDEX IF NOT EXISTS logs_ts ON logs (ts);
+CREATE TABLE IF NOT EXISTS price_minutes (
+    symbol TEXT, minute TEXT, source TEXT, open REAL, high REAL, low REAL, close REAL, n INTEGER,
+    PRIMARY KEY (symbol, minute, source)
+);
 """
 
 
 class Store:
-    def __init__(self, path: str | Path, readonly: bool = False):
-        self.path = str(path)
-        if readonly:
-            self.db = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, check_same_thread=False)
-        else:
-            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-            self.db = sqlite3.connect(self.path, check_same_thread=False)
-            self.db.execute("PRAGMA journal_mode=WAL")   # lets the API read while the bot writes
-            self.db.executescript(SCHEMA)
-            self._migrate()
-        self.db.row_factory = sqlite3.Row
+    def __init__(self, path: str | Path | None = None, readonly: bool = False, url: str | None = None):
+        self.db = DB(url=url, sqlite_path=path)
+        self.readonly = readonly
+        self._pending: list = []          # writes that failed, retried later (oldest first)
+        self._plock = threading.Lock()
+        self.healthy = True
+        self.last_error: str | None = None
+        self._schema_ok = readonly
+        if not readonly:
+            self.ensure_schema()
 
-    def _migrate(self):
-        """Older databases held Gold Ten only: tag those rows as GOLDTEN (runs once, keeps all history)."""
-        cols = [r[1] for r in self.db.execute("PRAGMA table_info(events)")]
-        if "strategy" not in cols:
-            self.db.execute("ALTER TABLE events ADD COLUMN strategy TEXT DEFAULT 'GOLDTEN'")
-            self.db.execute("UPDATE events SET strategy='GOLDTEN' WHERE strategy IS NULL")
-        if not self.db.execute("SELECT 1 FROM equity_by_strategy LIMIT 1").fetchone():
-            self.db.execute("INSERT OR IGNORE INTO equity_by_strategy "
-                            "SELECT 'GOLDTEN', ts, equity, realized, unrealized, charges FROM equity")
-        self.db.commit()
+    def ensure_schema(self) -> bool:
+        if not self._schema_ok:
+            try:
+                self.db.script(SCHEMA)
+                self._schema_ok = True
+            except DBError as exc:
+                log.error("Database schema not created yet (%s); will retry", exc)
+        return self._schema_ok
+
+    @property
+    def kind(self):
+        return self.db.kind
+
+    # ------------------------------------------------------------------ resilient writes
+    def _write(self, sql, params, many=False):
+        if not self._schema_ok:
+            self.ensure_schema()
+        with self._plock:
+            queue = self._pending + [(sql, params, many)]
+            self._pending = []
+        done = 0
+        try:
+            for q in queue:
+                self.db.run(q[0], q[1], many=q[2])
+                done += 1
+            if not self.healthy:
+                log.info("Database writes working again (%d delayed writes saved)", len(queue) - 1)
+            self.healthy, self.last_error = True, None
+        except DBError as exc:
+            with self._plock:
+                self._pending = queue[done:] + self._pending
+                if len(self._pending) > 20000:       # memory guard: keep the newest
+                    self._pending = self._pending[-20000:]
+            if self.healthy:
+                log.error("Database write failed (%s); keeping %d writes in memory and retrying", exc,
+                          len(self._pending))
+            self.healthy, self.last_error = False, str(exc)
+
+    def flush(self):
+        """Retry delayed writes (called from the heartbeat)."""
+        if self._pending:
+            self._write("SELECT 1", ())
 
     # ---- writes (bot) ----
-    def add_event(self, e, strategy: str = "GOLDTEN") -> int:
-        cur = self.db.execute(
-            "INSERT INTO events (ts, kind, contract, side, lots, price, pnl, charges, note, strategy) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (e.ts, e.kind, e.contract, e.side, e.lots, e.price, e.pnl, e.charges, e.note, strategy))
-        self.db.commit()
-        return cur.lastrowid
+    def add_event(self, e, strategy: str = "GOLDTEN"):
+        self._write("INSERT INTO events (ts, kind, contract, side, lots, price, pnl, charges, note, strategy) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (e.ts, e.kind, e.contract, e.side, e.lots, e.price, e.pnl, e.charges, e.note, strategy))
 
     def set(self, key: str, value):
-        self.db.execute("INSERT INTO kv (key, value, updated) VALUES (?,?,?) "
-                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated=excluded.updated",
-                        (key, json.dumps(value, default=str), time.time()))
-        self.db.commit()
+        self._write("INSERT INTO kv (key, value, updated) VALUES (?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated=excluded.updated",
+                    (key, json.dumps(value, default=str), time.time()))
 
     def add_equity(self, ts, equity, realized, unrealized, charges, strategy: str = "GOLDTEN"):
-        self.db.execute("INSERT OR REPLACE INTO equity_by_strategy VALUES (?,?,?,?,?,?)",
-                        (strategy, ts, equity, realized, unrealized, charges))
-        self.db.commit()
+        self._write("INSERT INTO equity_by_strategy VALUES (?,?,?,?,?,?) ON CONFLICT(strategy, ts) DO UPDATE SET "
+                    "equity=excluded.equity, realized=excluded.realized, unrealized=excluded.unrealized, "
+                    "charges=excluded.charges", (strategy, ts, equity, realized, unrealized, charges))
+
+    def add_logs(self, rows):
+        if rows:
+            self._write("INSERT INTO logs (ts, level, source, message) VALUES (?,?,?,?)", rows, many=True)
+
+    def add_minutes(self, rows):
+        """rows: (symbol, minute 'YYYY-MM-DD HH:MM', source, o, h, l, c, n)"""
+        if rows:
+            self._write("INSERT INTO price_minutes VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(symbol, minute, source) "
+                        "DO UPDATE SET high=excluded.high, low=excluded.low, close=excluded.close, n=excluded.n",
+                        rows, many=True)
+
+    def prune(self, log_days: int, minute_days: int, today):
+        import datetime as dt
+        self._write("DELETE FROM logs WHERE ts < ?", ((today - dt.timedelta(days=log_days)).isoformat(),))
+        self._write("DELETE FROM price_minutes WHERE minute < ?",
+                    ((today - dt.timedelta(days=minute_days)).isoformat(),))
 
     # ---- reads (API and bot restart) ----
+    def _q(self, sql, params=()):
+        return self.db.run(sql, params, fetch=True)
+
     def get(self, key: str, default=None):
-        row = self.db.execute("SELECT value, updated FROM kv WHERE key=?", (key,)).fetchone()
-        return default if not row else json.loads(row["value"])
+        rows = self._q("SELECT value FROM kv WHERE key=?", (key,))
+        return default if not rows else json.loads(rows[0]["value"])
 
     def get_with_time(self, key: str):
-        row = self.db.execute("SELECT value, updated FROM kv WHERE key=?", (key,)).fetchone()
-        return (None, None) if not row else (json.loads(row["value"]), row["updated"])
+        rows = self._q("SELECT value, updated FROM kv WHERE key=?", (key,))
+        return (None, None) if not rows else (json.loads(rows[0]["value"]), rows[0]["updated"])
 
     def events(self, limit=200, kinds=None, strategy=None):
         q, args, where = "SELECT * FROM events", [], []
@@ -89,9 +159,32 @@ class Store:
         if where:
             q += " WHERE " + " AND ".join(where)
         q += " ORDER BY id DESC LIMIT ?"
-        return [dict(r) for r in self.db.execute(q, args + [limit])]
+        return self._q(q, args + [limit])
 
     def equity_curve(self, limit=2000, strategy="GOLDTEN"):
-        rows = self.db.execute("SELECT * FROM equity_by_strategy WHERE strategy=? ORDER BY ts DESC LIMIT ?",
-                               (strategy, limit)).fetchall()
-        return [dict(r) for r in reversed(rows)]
+        rows = self._q("SELECT * FROM equity_by_strategy WHERE strategy=? ORDER BY ts DESC LIMIT ?",
+                       (strategy, limit))
+        return list(reversed(rows))
+
+    def logs(self, since=None, until=None, level=None, q=None, limit=500):
+        sql, args, where = "SELECT ts, level, source, message FROM logs", [], []
+        if since:
+            where.append("ts >= ?"); args.append(since)
+        if until:
+            where.append("ts <= ?"); args.append(until)
+        if level:
+            lv = {"WARNING": ("WARNING", "ERROR", "CRITICAL"), "ERROR": ("ERROR", "CRITICAL")}.get(
+                level.upper(), (level.upper(),))
+            where.append(f"level IN ({','.join('?' * len(lv))})"); args += list(lv)
+        if q:
+            where.append("message LIKE ?"); args.append(f"%{q}%")
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        rows = self._q(sql + " ORDER BY id DESC LIMIT ?", args + [limit])
+        return [(r["ts"], r["level"], r["source"], r["message"]) for r in reversed(rows)]
+
+    def minutes(self, symbol, since, until=None):
+        sql, args = "SELECT * FROM price_minutes WHERE symbol=? AND minute>=?", [symbol, since]
+        if until:
+            sql += " AND minute<=?"; args.append(until)
+        return self._q(sql + " ORDER BY minute, source", args)
