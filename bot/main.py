@@ -27,6 +27,7 @@ from .products import PRODUCTS, key
 from . import backup
 from .mentor import MentorFeed, compare as mentor_compare
 from .ticklog import TickLog
+from .dblog import DbLogHandler
 from .strategy import Bar, Engine, Wallet, pick_contract
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,7 +50,12 @@ def setup_logging(log_dir: Path):
     fh.setFormatter(fmt)
     sh = logging.StreamHandler(sys.stdout)
     sh.setFormatter(fmt)
-    logging.basicConfig(level=logging.INFO, handlers=[fh, sh])
+    global DB_LOG
+    DB_LOG = DbLogHandler(ROOT / env("LOG_DB_PATH", "data/logs.db"), env("LOG_KEEP_DAYS", 90, int))
+    logging.basicConfig(level=logging.INFO, handlers=[fh, sh, DB_LOG])
+
+
+DB_LOG = None   # every log line also goes to data/logs.db for the /debug page (90 days)
 
 
 def session_close(day: dt.date) -> dt.time:
@@ -301,6 +307,11 @@ class Bot:
             try:
                 self.ticklog.flush()
                 backup.save_db(ROOT / env("DB_PATH", "data/goldten.db"))
+                if day or time.time() - getattr(self, "_last_log_backup", 0) > 3600:   # logs: hourly + at close
+                    self._last_log_backup = time.time()
+                    if DB_LOG:
+                        DB_LOG.flush()
+                    backup.save_db(ROOT / env("LOG_DB_PATH", "data/logs.db"), "logs.db.gz")
                 if day:
                     backup.save_day(ROOT / env("TICK_DB_PATH", "data/ticks.db"), ROOT / env("LOG_DIR", "logs"), day)
             except Exception as exc:
@@ -430,6 +441,8 @@ class Bot:
             self.ticklog.flush()
         except Exception as exc:
             log.warning("Tick log write failed: %s", exc)
+        if DB_LOG:
+            DB_LOG.flush()
         if backup.enabled() and time.time() - self.last_backup > 600:     # cloud copy every 10 min
             self.last_backup = time.time()
             self.run_backup(day=None)

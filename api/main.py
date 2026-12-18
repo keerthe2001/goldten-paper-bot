@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
+import json
 import time
 from collections import deque
 from pathlib import Path
@@ -33,11 +34,15 @@ STALE_AFTER = 20  # seconds without a heartbeat -> bot shown as stopped
 
 app = FastAPI(title="MCX Paper Bot API")
 DASH_USER, DASH_PASS = os.getenv("DASH_USER"), os.getenv("DASH_PASS")
+DEBUG_KEY = os.getenv("DEBUG_KEY") or ""     # long random text; /debug pages need ?key=<it> instead of the login
 
 
 @app.middleware("http")
 async def password(request: Request, call_next):
     """Optional login for the dashboard (DASH_USER / DASH_PASS). /healthz stays open for the keep-awake pinger."""
+    if request.url.path.startswith("/debug"):
+        ok = len(DEBUG_KEY) >= 16 and _secrets.compare_digest(request.query_params.get("key", ""), DEBUG_KEY)
+        return await call_next(request) if ok else Response(status_code=404)
     if DASH_USER and DASH_PASS and request.url.path != "/healthz":
         ok = False
         h = request.headers.get("authorization", "")
@@ -50,6 +55,35 @@ async def password(request: Request, call_next):
         if not ok:
             return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="Paper bot"'})
     return await call_next(request)
+
+
+@app.get("/debug", response_class=PlainTextResponse)
+def debug(since: str | None = None, until: str | None = None, level: str | None = None, q: str | None = None,
+          limit: int = Query(500, le=5000)):
+    """Plain-text troubleshooting page (no login, needs ?key=DEBUG_KEY). Examples:
+      /debug?key=...                         last 500 log lines + current status of every product
+      /debug?key=...&level=WARNING           only warnings and errors
+      /debug?key=...&since=2026-12-18 09:00&until=2026-12-18 09:30
+      /debug?key=...&q=GOLDTEN               lines containing GOLDTEN
+    """
+    from bot.dblog import read, redact
+    out = []
+    s = store()
+    if s:
+        beat, updated = s.get_with_time("heartbeat")
+        age = None if updated is None else round(time.time() - updated)
+        out.append(f"== STATUS  heartbeat {age}s ago  {redact(json.dumps(beat or {}, default=str))}")
+        for x in (beat or {}).get("strategies") or [{"id": "GOLDTEN"}]:
+            snap = s.get(key(x["id"], "snapshot")) or {}
+            lv, p = snap.get("levels") or {}, snap.get("position")
+            out.append(f"-- {x['id']} {snap.get('active')} levels buy {lv.get('buy_entry')} sell {lv.get('sell_entry')} "
+                       f"4D {lv.get('hh4')}/{lv.get('ll4')} 2D {lv.get('hh2')}/{lv.get('ll2')} gap {snap.get('gap_entry')} "
+                       f"gapstop {snap.get('gap_stop')} block {snap.get('entry_block')} mentor {snap.get('mentor')} "
+                       f"pos {json.dumps(p, default=str) if p else 'flat'} ltp {(snap.get('last_price') or {}).get(snap.get('active'))}")
+    out.append(f"== LOG ({level or 'all levels'}{', ' + q if q else ''}{', from ' + since if since else ''})")
+    for ts, lvl, src, msg in read(ROOT / (os.getenv("LOG_DB_PATH") or "data/logs.db"), since, until, level, q, limit):
+        out.append(f"{ts} {lvl:<7} {src} | {msg}")
+    return "\n".join(out)
 
 
 @app.get("/healthz")

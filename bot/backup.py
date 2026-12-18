@@ -50,18 +50,19 @@ def _upload_bytes(data: bytes, path_in_repo: str, message: str):
                     repo_type="dataset", commit_message=message)
 
 
-def save_db(db_path: Path):
-    """Consistent snapshot of the main SQLite database (safe while the bot is writing)."""
+def save_db(db_path: Path, name: str = "goldten.db"):
+    """Consistent snapshot of a SQLite database (safe while the bot is writing)."""
     if not enabled() or not db_path.exists():
         return
     with tempfile.TemporaryDirectory() as d:
-        snap = Path(d) / "goldten.db"
+        snap = Path(d) / name
         src, dst = sqlite3.connect(db_path), sqlite3.connect(snap)
         with dst:
             src.backup(dst)
         src.close(), dst.close()
-        _upload_bytes(snap.read_bytes(), "goldten.db", "database snapshot")
-    log.info("Backup: database saved to Hugging Face")
+        _upload_bytes(gzip.compress(snap.read_bytes()) if name.endswith(".gz") else snap.read_bytes(),
+                      name, f"{name} snapshot")
+    log.info("Backup: %s saved to Hugging Face", name)
 
 
 def save_day(ticks_db: Path, log_dir: Path, day: dt.date):
@@ -94,19 +95,20 @@ def save_day(ticks_db: Path, log_dir: Path, day: dt.date):
     log.info("Backup: prices and log for %s saved to Hugging Face", d)
 
 
-def restore_db(db_path: Path):
+def restore_db(db_path: Path, name: str = "goldten.db"):
     if not enabled():
         return
     from huggingface_hub import hf_hub_download
     token, repo = _cfg()
     try:
-        p = hf_hub_download(repo, "goldten.db", repo_type="dataset", token=token, force_download=True)
+        p = hf_hub_download(repo, name, repo_type="dataset", token=token, force_download=True)
     except Exception as exc:          # first run: nothing saved yet
-        print(f"Restore: no saved database yet ({exc.__class__.__name__}); starting fresh")
+        print(f"Restore: no saved {name} yet ({exc.__class__.__name__}); starting fresh")
         return
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    db_path.write_bytes(Path(p).read_bytes())
-    print(f"Restore: database downloaded from {repo}")
+    data = Path(p).read_bytes()
+    db_path.write_bytes(gzip.decompress(data) if name.endswith(".gz") else data)
+    print(f"Restore: {name} downloaded from {repo}")
 
 
 if __name__ == "__main__":
@@ -114,5 +116,6 @@ if __name__ == "__main__":
     load_dotenv(ROOT / ".env")
     if sys.argv[1:] == ["restore"]:
         restore_db(ROOT / (os.getenv("DB_PATH") or "data/goldten.db"))
+        restore_db(ROOT / (os.getenv("LOG_DB_PATH") or "data/logs.db"), "logs.db.gz")
     else:
         print(__doc__)
