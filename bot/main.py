@@ -132,6 +132,9 @@ class Bot:
         self.tick_count = 0
         self.last_backup = time.time()
         self.mentor_feed = MentorFeed()
+        self.quiet_days: set = set()       # days found to be exchange holidays (no prices at all)
+        self.prices_day, self.prices_today, self.morning_quiet = None, 0, None
+        self.session_state_note = ""
         self.last_price_time = time.time()
         self.last_good: dict = {}         # symbol -> (price, time) last accepted price
         self.suspect: dict = {}           # symbol -> price that jumped too far, waiting for confirmation
@@ -218,6 +221,7 @@ class Bot:
                 return False
             log.warning("Price check: %s move to %.0f confirmed by a second price; accepted", sym, px)
         self.suspect.pop(sym, None)
+        self.prices_today += 1
         self.last_good[sym] = (px, now)
         self.last_price_time = now
         return True
@@ -239,7 +243,7 @@ class Bot:
                              "writes are kept in memory and retried.")
         if self.session_state != "open":
             return
-        if time.time() - self.last_price_time > 60:
+        if self.prices_today > 0 and time.time() - self.last_price_time > 60:
             self.alert("prices", f"No prices for {time.time() - self.last_price_time:.0f} s during market hours "
                                  "(stream and backup polling both silent).", every=600)
         n = getattr(self.feed, "__dict__", {}).get("_refusals", 0)
@@ -680,7 +684,7 @@ class Bot:
                     time.sleep(10)
             except Exception as exc:
                 log.exception("Loop error: %s", exc)
-                self.tg.send(f"⚠️ Paper bot error: {exc}")
+                self.alert("loop-error", f"Paper bot error (retrying every 30 s): {exc}", every=3600)
                 self.session_state = "error"
                 self.beat(force=True)
                 self.prepared_day = None      # re-login and re-prepare on the next pass
@@ -690,7 +694,25 @@ class Bot:
         now = self.feed.now()
         day = now.date()
         close = session_close(day)
-        trading_day = day.weekday() < 5 and day not in self.holidays
+        trading_day = day.weekday() < 5 and day not in self.holidays and day not in self.quiet_days
+        # Holiday detection: no price at all by 09:30 -> the morning session is closed (wait quietly for
+        # 17:00); still none by 17:30 -> exchange holiday: stop for the day, no errors or alerts.
+        if trading_day and self.prices_day == day and self.prices_today == 0 and self.session_state == "open":
+            if now.time() >= dt.time(17, 30):
+                log.info("No prices at all today: treating %s as an exchange holiday", day)
+                self.quiet_days.add(day)
+                self.feed.stop_stream()
+                self.session_state = "holiday"
+                self.beat(force=True)
+                return
+            if dt.time(9, 30) <= now.time() < dt.time(16, 55):
+                if self.morning_quiet != day:
+                    self.morning_quiet = day
+                    log.info("No prices since 09:00: morning session closed today; waiting for 17:00")
+                self.session_state_note = "morning session closed; waiting for 17:00"
+                self.beat()
+                time.sleep(5)
+                return
         if not trading_day or now.time() < dt.time(8, 45) or now.time() >= close:
             if self.session_state == "open":
                 if trading_day and now.time() >= close and self.mode == "live":
@@ -715,6 +737,7 @@ class Bot:
             return
         if self.prepared_day != day:
             self.prepare(day, now)
+            self.prices_day, self.prices_today = day, 0
 
         # drain live prices (one thread handles all strategy logic -> no race conditions)
         got = False
@@ -734,7 +757,8 @@ class Bot:
             pass
 
         # backup: stream silent for 15 s -> poll prices over REST
-        if not got and time.time() - getattr(self.feed, "last_stream_tick", 0) > 15:
+        if not got and time.time() - getattr(self.feed, "last_stream_tick", 0) > 15 \
+                and (self.prices_today > 0 or now.time() < dt.time(9, 30) or now.time() >= dt.time(16, 55)):
             for tok, sym in self.token_to_symbol.items():
                 st = self.symbol_to_strat[sym]
                 try:
