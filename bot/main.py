@@ -314,6 +314,44 @@ class Bot:
             hi = lo = px
         return any(lo * (1 - self.NEAR) <= x <= hi * (1 + self.NEAR) for x in levels)
 
+    def diagnose_quiet(self, now: dt.datetime) -> str | None:
+        """No price since the session opened. One quote request tells us why:
+          exchange's last trade is from before this session -> "closed" (holiday / session closed)
+          last trade is from this session                    -> market open, our stream is broken: alert, restart it
+          Angel does not answer                              -> Angel unreachable: alert
+        Asked once a minute at most, starting a minute after 09:00 / 17:00."""
+        start = dt.datetime.combine(now.date(), dt.time(17, 0) if now.time() >= dt.time(17, 0) else dt.time(9, 0))
+        if now < start + dt.timedelta(minutes=1) or self.mode != "live":
+            return None
+        if time.time() - getattr(self, "_last_diag", 0) < 60:
+            return getattr(self, "_diag", None)
+        self._last_diag = time.time()
+        tok = next(iter(self.token_to_symbol), None)
+        if not tok:
+            return None
+        try:
+            last = self.feed.last_trade_time(tok)
+        except Exception as exc:
+            self._diag = "unreachable"
+            self.alert("angel-down", f"Angel One is not answering ({exc.__class__.__name__}); no prices since "
+                                     f"{start:%H:%M}. Will keep trying.", every=1800)
+            return self._diag
+        if last is None:
+            self._diag = None
+        elif last < start:
+            if getattr(self, "_diag", None) != "closed":
+                log.info("Exchange's last trade %s is before %s: MCX is not trading this session", last,
+                         start.strftime("%H:%M"))
+            self._diag = "closed"
+        else:
+            self._diag = "stream-broken"
+            self.alert("stream-broken", f"MCX is trading (last trade {last:%H:%M:%S}) but the bot gets no prices: "
+                                        "restarting the price stream.", every=900)
+            self.feed.stop_stream()
+            self.feed.start_stream(list(self.token_to_symbol),
+                                   lambda tok, px, op=None, hi=None, lo=None: self.ticks.put((tok, px, op, hi, lo)))
+        return self._diag
+
     def retry_missing_levels(self, now: dt.datetime):
         """A product that got no levels at startup (Angel blocked the data) tries again every 5 minutes,
         instead of sitting out the whole day."""
@@ -705,9 +743,24 @@ class Bot:
             trading_day = trading_day and False       # morning session closed: start at 16:55 for the evening
             if self.session_state not in ("holiday", "closed") or now.time() >= dt.time(8, 45):
                 self.session_state_note = "MCX holiday: morning session closed, evening opens 17:00"
-        # Holiday detection: no price at all by 09:30 -> the morning session is closed (wait quietly for
-        # 17:00); still none by 17:30 -> exchange holiday: stop for the day, no errors or alerts.
+        # No price at all since the open: ask the exchange WHY (one request) -- see diagnose_quiet().
         if trading_day and self.prices_day == day and self.prices_today == 0 and self.session_state == "open":
+            verdict = self.diagnose_quiet(now)
+            if verdict == "closed":
+                if now.time() >= dt.time(17, 0):
+                    log.info("MCX did not trade today (exchange's last trade is before today's sessions): "
+                             "holiday, stopping for the day")
+                    self.quiet_days.add(day)
+                    self.feed.stop_stream()
+                    self.session_state = "holiday"
+                else:
+                    self.session_state_note = "MCX morning session closed today; waiting for 17:00"
+                self.beat(force=True)
+                time.sleep(5)
+                return
+        # Last fallback if the exchange can't be asked: none by 09:30 -> wait for 17:00; none by 17:30 -> holiday.
+        if trading_day and self.prices_day == day and self.prices_today == 0 and self.session_state == "open" \
+                and getattr(self, "_diag", None) not in ("stream-broken", "unreachable"):
             if now.time() >= dt.time(17, 30):
                 log.info("No prices at all today: treating %s as an exchange holiday", day)
                 self.quiet_days.add(day)
@@ -768,7 +821,8 @@ class Bot:
 
         # backup: stream silent for 15 s -> poll prices over REST
         if not got and time.time() - getattr(self.feed, "last_stream_tick", 0) > 15 \
-                and (self.prices_today > 0 or now.time() < dt.time(9, 30) or now.time() >= dt.time(16, 55)):
+                and (self.prices_today > 0 or now.time() < dt.time(9, 30) or now.time() >= dt.time(16, 55)
+                     or getattr(self, "_diag", None) == "stream-broken"):
             for tok, sym in self.token_to_symbol.items():
                 st = self.symbol_to_strat[sym]
                 try:

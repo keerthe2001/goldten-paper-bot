@@ -215,6 +215,23 @@ class AngelFeed:
             return float(q["open"]), float(q["high"]), float(q["low"]), float(q["ltp"])
         return _retry(_do, f"Quote {token}")
 
+    def last_trade_time(self, token) -> dt.datetime | None:
+        """When MCX last traded this contract, as the exchange reports it (one request, no retry).
+        Raises if Angel itself does not answer."""
+        res = self.api.getMarketData("FULL", {"MCX": [token]})
+        rows = (res or {}).get("data", {}).get("fetched") or []
+        if not res or not res.get("status") or not rows:
+            raise RuntimeError(res.get("message") if res else "empty response")
+        q = rows[0]
+        for k in ("exchTradeTime", "exchFeedTime"):
+            v = (q.get(k) or "").strip()
+            for fmt in ("%d-%b-%Y %H:%M:%S", "%d-%m-%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%d-%b-%Y %H:%M"):
+                try:
+                    return dt.datetime.strptime(v, fmt)
+                except ValueError:
+                    pass
+        return None
+
     def hourly_bar(self, token, day: dt.date):
         """The day's open/high/low/close rebuilt from that day's hourly candles (None if Angel has none)."""
         rows = self._candles(token, "ONE_HOUR", dt.datetime.combine(day, dt.time(9, 0)),
@@ -379,6 +396,9 @@ class SimFeed:
 
     def quote(self, token):
         raise RuntimeError("no quotes in the fake market")
+
+    def last_trade_time(self, token):
+        return self.now()
 
     def hourly_bar(self, token, day):
         return None
