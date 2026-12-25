@@ -297,3 +297,30 @@ def test_gold_products_scale_pnl_by_lot_size():
         ticks(e, NOV, [((9, 0), 129000), ((9, 10), 129000), ((10, 0), 130200)])
         assert e.pos and e.pos.target == pytest.approx(130000 * 1.0012 * 1.015)
         assert e.unrealized() == pytest.approx((130200 - 130000 * 1.0012) * 2 * mult)
+
+
+def test_day_high_low_from_stream_replace_candle_checks():
+    """Quote-mode stream: the exchange's day high/low arrive with every price. A spike the stream skipped
+    (30 Nov 2026 style) still decides the gap at 09:10 and fills entries later, with no candle requests."""
+    e = engine()
+    e.require_candles = True
+    e.prepare_day(DAY, EXP, {NOV: HIST})                       # buy level 130,156
+    ticks(e, NOV, [((9, 0), 129000)])
+    # yesterday's figures at the open (day open far from today's first price): ignored
+    assert e.on_day_extremes(t(9, 0, 5), NOV, 127000, 131000, 126500) == [] and not e.day_ok.get(NOV)
+    # today's: open 129,000 = first price; a spike to 130,300 the stream never showed
+    e.on_day_extremes(t(9, 5), NOV, 129000, 130300, 128900)
+    assert e.day_ok[NOV] and e.pre_ext[NOV][0] == 130300
+    ev = ticks(e, NOV, [((9, 10), 129900)])                    # no waiting for candles: decided at once
+    assert kinds(ev) == ["GAP"] and e.gap_entry[1] == "wait"
+
+
+def test_missed_spike_after_order_time_fills_at_the_level():
+    e = engine()
+    e.prepare_day(DAY, EXP, {NOV: HIST})
+    ticks(e, NOV, [((9, 0), 129000), ((9, 10), 129100), ((10, 0), 130100)])
+    e.on_day_extremes(t(10, 0, 1), NOV, 129000, 130100, 128900)   # nothing new
+    assert e.pos is None
+    ev = e.on_day_extremes(t(10, 0, 2), NOV, 129000, 130200, 128900)   # day high jumped: a missed spike
+    assert kinds(ev) == ["ENTRY"] and e.pos.entry == pytest.approx(130000 * 1.0012)
+    assert "missed by live feed" in ev[0].note and e.last_price[NOV] == 130100

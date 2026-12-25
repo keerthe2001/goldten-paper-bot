@@ -250,10 +250,13 @@ class AngelFeed:
             if not res or not res.get("status"):
                 raise RuntimeError(res.get("message") if res else "empty response")
             return float(res["data"]["ltp"])
-        return _retry(_do, f"LTP {trading_symbol}", tries=3, base=1.0)
+        return _do()          # one quick try: the caller polls again in a few seconds
 
-    def start_stream(self, tokens: list[str], on_price: Callable[[str, float], None]):
-        """WebSocket stream. Prices arrive in paise -> divide by 100."""
+    def start_stream(self, tokens: list[str], on_price: Callable):
+        """WebSocket stream in QUOTE mode: every update carries the last price AND the exchange's own
+        open / high / low of the day, so a spike the stream skipped still shows up (as a new day high
+        or low) without any extra request. Prices arrive in paise -> divide by 100.
+        on_price(token, ltp, day_open, day_high, day_low)"""
         from SmartApi.smartWebSocketV2 import SmartWebSocketV2
         self._stream_cb = on_price
         sws = SmartWebSocketV2(self.jwt, self.api_key, self.client_code, self.feed_token,
@@ -262,11 +265,14 @@ class AngelFeed:
         def on_data(wsapp, msg):
             try:
                 self.last_stream_tick = time.time()
-                on_price(str(msg["token"]), msg["last_traded_price"] / 100.0)
+                hi, lo, op = (msg.get("high_price_of_the_day"), msg.get("low_price_of_the_day"),
+                              msg.get("open_price_of_the_day"))
+                on_price(str(msg["token"]), msg["last_traded_price"] / 100.0,
+                         op / 100.0 if op else None, hi / 100.0 if hi else None, lo / 100.0 if lo else None)
             except Exception as exc:
                 log.warning("Bad stream message: %s", exc)
 
-        sws.on_open = lambda wsapp: sws.subscribe("paperbot", 1, [{"exchangeType": 5, "tokens": tokens}])
+        sws.on_open = lambda wsapp: sws.subscribe("paperbot", 2, [{"exchangeType": 5, "tokens": tokens}])
         sws.on_data = on_data
         sws.on_error = lambda *a: log.warning("Stream error: %s", a[-1] if a else "")
         sws.on_close = lambda wsapp: log.warning("Stream closed")
@@ -394,7 +400,7 @@ class SimFeed:
                 self.step()
                 self.last_stream_tick = time.time()
                 for tok in tokens:
-                    on_price(tok, self.ltp(self._all.get(tok, ""), tok))
+                    on_price(tok, self.ltp(self._all.get(tok, ""), tok), None, None, None)
                 time.sleep(0.05)
         threading.Thread(target=run, daemon=True, name="sim-stream").start()
 

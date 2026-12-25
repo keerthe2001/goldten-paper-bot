@@ -195,7 +195,8 @@ class Bot:
         except Exception as exc:
             log.warning("Tick log cleanup failed: %s", exc)
         self.feed.stop_stream()
-        self.feed.start_stream(list(self.token_to_symbol), lambda tok, px: self.ticks.put((tok, px)))
+        self.feed.start_stream(list(self.token_to_symbol),
+                               lambda tok, px, op=None, hi=None, lo=None: self.ticks.put((tok, px, op, hi, lo)))
         self.prepared_day = day
         self.session_state = "open"
 
@@ -521,6 +522,16 @@ class Bot:
             tok = st.contracts.get(sym, {}).get("token")
             if not tok:
                 continue
+            if e.day_ok.get(sym):
+                # the stream's exchange day high/low already cover everything since the open: no candle
+                # requests are needed (neither for 09:10 nor for missed spikes)
+                if sym not in e.pre_checked and now >= place:
+                    e.pre_checked.add(sym)
+                    hi, lo = e.pre_ext.get(sym, [None, None])
+                    log.info("[%s] Order time: exchange day high %s / low %s for %s (from the stream)", st.id,
+                             hi, lo, sym)
+                continue
+            # Fallback (only if the stream's day high/low are missing or unproven):
             # 1) order-time gap decision: 09:00-09:10 candles (1-min and 5-min)
             if sym not in e.pre_checked and now >= place:
                 try:
@@ -709,7 +720,7 @@ class Bot:
         got = False
         try:
             for i in range(500):          # a batch, then fall through to the heartbeat
-                tok, px = self.ticks.get(timeout=0.5) if i == 0 else self.ticks.get_nowait()
+                tok, px, op, hi, lo = self.ticks.get(timeout=0.5) if i == 0 else self.ticks.get_nowait()
                 sym = self.token_to_symbol.get(tok)
                 if sym and px > 0 and self.accept_price(sym, px):
                     got = True
@@ -717,6 +728,8 @@ class Bot:
                     self.ticklog.tick(self.feed.now(), sym, px, "stream")
                     st = self.symbol_to_strat[sym]
                     self.handle(st, st.engine.on_tick(self.feed.now(), sym, px))
+                    if hi and lo:       # exchange day high/low: catches spikes between stream updates, no request
+                        self.handle(st, st.engine.on_day_extremes(self.feed.now(), sym, op, hi, lo))
         except queue.Empty:
             pass
 
