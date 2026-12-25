@@ -23,6 +23,7 @@ from dotenv import load_dotenv
 from .feed import AngelFeed, AuthError, SimFeed
 from .notify import Sheets, Telegram
 from .store import Store
+from .holidays import expected as mcx_expected
 from .products import ACTIVE, PRODUCTS, key
 from . import backup
 from .mentor import MentorFeed, compare as mentor_compare
@@ -60,7 +61,10 @@ DB_LOG = None   # every log line also goes to the database (table logs) for the 
 
 
 def session_close(day: dt.date) -> dt.time:
-    """MCX bullion closes 23:30 IST, or 23:55 while the US is on daylight-saving time."""
+    """MCX bullion closes 23:30 IST, or 23:55 while the US is on daylight-saving time;
+    17:00 on a day whose evening session is a holiday (New Year's Day)."""
+    if mcx_expected(day) == "evening":
+        return dt.time(17, 0)
     ny = dt.datetime.combine(day, dt.time(12, 0), tzinfo=ZoneInfo("America/New_York"))
     return dt.time(23, 55) if ny.dst() else dt.time(23, 30)
 
@@ -694,7 +698,13 @@ class Bot:
         now = self.feed.now()
         day = now.date()
         close = session_close(day)
-        trading_day = day.weekday() < 5 and day not in self.holidays and day not in self.quiet_days
+        cal = mcx_expected(day)
+        trading_day = day.weekday() < 5 and day not in self.holidays and day not in self.quiet_days \
+            and cal != "full"
+        if cal == "morning" and now.time() < dt.time(16, 55):
+            trading_day = trading_day and False       # morning session closed: start at 16:55 for the evening
+            if self.session_state not in ("holiday", "closed") or now.time() >= dt.time(8, 45):
+                self.session_state_note = "MCX holiday: morning session closed, evening opens 17:00"
         # Holiday detection: no price at all by 09:30 -> the morning session is closed (wait quietly for
         # 17:00); still none by 17:30 -> exchange holiday: stop for the day, no errors or alerts.
         if trading_day and self.prices_day == day and self.prices_today == 0 and self.session_state == "open":
