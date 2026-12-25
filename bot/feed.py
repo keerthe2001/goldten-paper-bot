@@ -94,6 +94,8 @@ class AngelFeed:
 
         def _do():
             api = SmartConnect(api_key=self.api_key)
+            from .apicount import install
+            install(api)                       # count every request (shown on the /debug page)
             self._quiet_smartapi()
             # The library always sends a hard-coded placeholder IP (106.193.147.98) because of a
             # bug in its IP detection; send the real one instead.

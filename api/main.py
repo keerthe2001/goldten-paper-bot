@@ -72,6 +72,10 @@ def debug(since: str | None = None, until: str | None = None, level: str | None 
     if s:
         beat, updated = s.get_with_time("heartbeat")
         age = None if updated is None else round(time.time() - updated)
+        req = (beat or {}).get("angel_requests") or {}
+        out.append(f"== ANGEL REQUESTS  today {req.get('total_today', 0)} {req.get('today', {})} | last hour "
+                   f"{req.get('last_hour', {})} | last minute {req.get('last_min', {})} | peak/min "
+                   f"{req.get('peak_per_min', 0)} | refused today {req.get('refused_today', 0)}")
         out.append(f"== STATUS  heartbeat {age}s ago  {redact(json.dumps(beat or {}, default=str))}")
         for x in (beat or {}).get("strategies") or [{"id": "GOLDTEN"}]:
             snap = s.get(key(x["id"], "snapshot")) or {}

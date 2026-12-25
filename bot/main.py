@@ -673,6 +673,7 @@ class Bot:
             "poll_age_s": round(time.time() - self.last_price_time, 1),
             "db_ok": self.store.healthy, "db_error": self.store.last_error, "db": self.store.kind,
             "rejected_prices": self.rejected,
+            "angel_requests": __import__("bot.apicount", fromlist=["COUNTER"]).COUNTER.summary(),
             "strategies": [dict(id=st.id, label=st.p.label, mult=st.p.mult) for st in self.strats.values()],
         })
         for st in self.strats.values():
