@@ -324,3 +324,10 @@ def test_missed_spike_after_order_time_fills_at_the_level():
     ev = e.on_day_extremes(t(10, 0, 2), NOV, 129000, 130200, 128900)   # day high jumped: a missed spike
     assert kinds(ev) == ["ENTRY"] and e.pos.entry == pytest.approx(130000 * 1.0012)
     assert "missed by live feed" in ev[0].note and e.last_price[NOV] == 130100
+
+
+def test_session_close_follows_us_daylight_saving_and_holidays():
+    from bot.main import session_close
+    assert session_close(dt.date(2026, 12, 24)) == dt.time(23, 55)    # US winter: MCX open till 23:55
+    assert session_close(dt.date(2027, 7, 1)) == dt.time(23, 30)      # US summer: till 23:30
+    assert session_close(dt.date(2027, 1, 1)) == dt.time(17, 0)       # New Year: evening session closed

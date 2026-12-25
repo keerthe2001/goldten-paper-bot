@@ -61,12 +61,12 @@ DB_LOG = None   # every log line also goes to the database (table logs) for the 
 
 
 def session_close(day: dt.date) -> dt.time:
-    """MCX bullion closes 23:30 IST, or 23:55 while the US is on daylight-saving time;
+    """MCX bullion closes 23:55 IST in the US winter, 23:30 while the US is on daylight-saving time;
     17:00 on a day whose evening session is a holiday (New Year's Day)."""
     if mcx_expected(day) == "evening":
         return dt.time(17, 0)
     ny = dt.datetime.combine(day, dt.time(12, 0), tzinfo=ZoneInfo("America/New_York"))
-    return dt.time(23, 55) if ny.dst() else dt.time(23, 30)
+    return dt.time(23, 30) if ny.dst() else dt.time(23, 55)
 
 
 class Strat:
